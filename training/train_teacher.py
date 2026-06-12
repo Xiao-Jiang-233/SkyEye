@@ -298,6 +298,9 @@ def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
 
     for images, labels in loader:
         images = images.to(device)
+        # channels_last (NHWC): 与训练时保持一致的 tensor core 路径
+        if cfg.get("use_channels_last") and device.type == "cuda":
+            images = images.to(memory_format=torch.channels_last)
         labels_device = labels.to(device)
         logits = model(images)
         batch_size = labels_device.size(0)
@@ -457,6 +460,11 @@ def _create_model(cfg, device, checkpoint_path=None, pretrained=None):
         num_classes=cfg["num_classes"],
         pretrained=pretrained,
     ).to(device)
+
+    # channels_last (NHWC) 内存格式：tensor core 友好，+10-20% 吞吐
+    if cfg.get("use_channels_last") and device.type == "cuda":
+        teacher = teacher.to(memory_format=torch.channels_last)
+
     if checkpoint_path and os.path.exists(checkpoint_path):
         teacher.load_state_dict(torch.load(checkpoint_path, weights_only=True, map_location=device))
         print(f"Loaded: {checkpoint_path}")
@@ -464,6 +472,12 @@ def _create_model(cfg, device, checkpoint_path=None, pretrained=None):
     if device.type == "cuda" and torch.cuda.device_count() > 1:
         print(f"启用 DataParallel: {torch.cuda.device_count()} 张 GPU")
         teacher = nn.DataParallel(teacher)
+
+    # torch.compile 图优化：减少 kernel launch 开销，提升 GPU 占用
+    if cfg.get("use_torch_compile") and device.type == "cuda":
+        print("Compiling model with torch.compile (mode='reduce-overhead')...")
+        teacher = torch.compile(teacher, mode="reduce-overhead")
+
     return teacher
 
 
@@ -760,6 +774,9 @@ def train_teacher(resume_path=None):
         pbar = tqdm(train_loader, desc=f"{mode_tag} Epoch {epoch_label}/{total-1}")
         for images, labels in pbar:
             images, labels = images.to(device), labels.to(device)
+            # channels_last (NHWC): 减少 tensor core 访存，+10-20% 吞吐
+            if cfg.get("use_channels_last") and device.type == "cuda":
+                images = images.to(memory_format=torch.channels_last)
             mixed_images, labels_a, labels_b, lam = mixup_data(images, labels, mixup_alpha)
 
             optimizer.zero_grad()

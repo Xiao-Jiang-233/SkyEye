@@ -216,6 +216,9 @@ class DistillationTrainer:
             tuple: (total_loss, kd_loss, feat_loss, preds, grad_norm)
         """
         images, labels = images.to(self.device), labels.to(self.device)
+        # channels_last (NHWC): 减少 tensor core 访存，+10-20% 吞吐
+        if self.cfg.get("use_channels_last") and self.device.type == "cuda":
+            images = images.to(memory_format=torch.channels_last)
 
         # 获取 Teacher 输出（无梯度）
         with torch.no_grad():
@@ -628,6 +631,9 @@ class DistillationTrainer:
 
         for images, labels in loader:
             images = images.to(self.device)
+            # channels_last (NHWC): 与训练时保持一致的 tensor core 路径
+            if self.cfg.get("use_channels_last") and self.device.type == "cuda":
+                images = images.to(memory_format=torch.channels_last)
             labels_device = labels.to(self.device)
             teacher_logits, teacher_feats = self.teacher(
                 images,

@@ -901,17 +901,20 @@ def create_dataloaders(data_root=None, img_size=None, batch_size=None, num_worke
         val_idx,
     )
 
+    prefetch = cfg.get("prefetch_factor", 2)
     train_loader = DataLoader(
         train_ds, batch_size=bs, shuffle=True,
         num_workers=nw, pin_memory=torch.cuda.is_available(),
-        persistent_workers=False,
+        persistent_workers=nw > 0,
+        prefetch_factor=prefetch if nw > 0 else None,
         worker_init_fn=_seed_worker,
         generator=_make_generator(cfg["seed"]),
     )
     val_loader = DataLoader(
         val_ds, batch_size=bs, shuffle=False,
         num_workers=nw, pin_memory=torch.cuda.is_available(),
-        persistent_workers=False,
+        persistent_workers=nw > 0,
+        prefetch_factor=prefetch if nw > 0 else None,
         worker_init_fn=_seed_worker,
         generator=_make_generator(cfg["seed"] + 1),
     )

@@ -28,11 +28,12 @@ if torch.cuda.is_available():
 def _auto_num_workers():
     """自适应 DataLoader 线程数。
 
-    Windows spawn 下保守取 2，Linux 取 CPU 核数的一半（上限 8）。
+    Windows spawn 下取 6（32 线程 CPU：6×4 OMP=24 线程，留 8 给主进程+GPU 驱动），
+    Linux 取 CPU 核数的一半（上限 8）。
     """
     cpu_count = os.cpu_count() or 4
     if sys.platform == "win32":
-        return min(2, max(0, cpu_count // 2))
+        return min(6, max(2, cpu_count // 6))
     return min(8, max(0, cpu_count // 2))
 
 
@@ -59,11 +60,11 @@ _AMP = _detect_amp()
 
 
 def _auto_batch_size():
-    """自适应 batch_size：≤8GB 保守 ≈1GB/样本，>8GB ≈0.5GB/样本"""
+    """自适应 batch_size：≤8GB → 1.5×VRAM(GB)，>8GB → 2×VRAM(GB)"""
     if not torch.cuda.is_available():
         return 4  # CPU fallback
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-    ratio = 1.0 if vram_gb <= 10 else 2.0
+    ratio = 1.5 if vram_gb <= 10 else 2.0
     return max(4, min(int(vram_gb * ratio), 96))
 
 
@@ -139,7 +140,11 @@ CONFIG = {
     "amp_dtype": _AMP["amp_dtype"],           # auto: sm≥80→bfloat16, sm<80→float16
     "use_grad_scaler": _AMP["use_grad_scaler"],  # FP16 需要 GradScaler 防 underflow
     "use_tb": True,              # TensorBoard 日志（需 pip install tensorboard）
-    "num_workers": _auto_num_workers(),  # 自适应：Win→2, Linux→min(4, cpu//2)
+    "num_workers": _auto_num_workers(),  # 自适应：Win→4, Linux→min(8, cpu//2)
+    "prefetch_factor": 4,          # DataLoader 预取队列深度（默认 2），加大让 GPU 不等 CPU
+    "use_channels_last": True,     # NHWC 内存格式 → tensor core 吞吐 +10-20%（仅 CUDA 生效）
+    # torch.compile 需 Triton（仅 Linux），Windows 上自动关闭
+    "use_torch_compile": sys.platform != "win32",  # Linux → inductor 编译加速
     "training_backup_keep": 3,   # 完整训练周期备份保留数量（含优化器/EMA，文件较大）
     "teacher_resume_backup": None,  # e.g. results/checkpoints/teacher/teacher_backup_epoch_08.pth
     "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
@@ -158,14 +163,9 @@ CONFIG = {
     # ---- Logit Adjustment（方案 A）----
     # bias > 0 → 更难被判为该类；bias < 0 → 更容易被判为该类
     # 教师 bias 由 scripts/search_bias.py 在 calibration 子集搜索、evaluation 独立验证。
-    # 搜索日期：2026-06-12，ckpt: results/teacher_best.pth
-    # 学生必须在蒸馏完成后独立搜索，不能复用教师 bias。
-    "teacher_logit_bias": {
-        "cloudy": 0.65,
-        "sunny": 0.0,
-        "rainy": 0.1,
-        "foggy": -0.3,
-    },
+    # 当前教师 bias 在独立 evaluation 上无收益，保持关闭。
+    # 学生默认同样关闭；蒸馏完成后须独立搜索，且仅在 evaluation 有收益时启用。
+    "teacher_logit_bias": {},
     "student_logit_bias": {},
 
     # ---- Cost-Sensitive Loss（方案 B）----

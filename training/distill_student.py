@@ -32,6 +32,8 @@ def run_distillation(resume_path=None):
         num_classes=cfg["num_classes"],
         pretrained=False,  # 使用自己训练的权重
     ).to(device)
+    if cfg.get("use_channels_last") and device.type == "cuda":
+        teacher = teacher.to(memory_format=torch.channels_last)
     if resume_path is None:
         if not os.path.isfile(cfg["teacher_ckpt"]):
             raise FileNotFoundError(
@@ -54,9 +56,14 @@ def run_distillation(resume_path=None):
         num_classes=cfg["num_classes"],
         pretrained=(resume_path is None),
     ).to(device)
+    if cfg.get("use_channels_last") and device.type == "cuda":
+        student = student.to(memory_format=torch.channels_last)
     if device.type == "cuda" and torch.cuda.device_count() > 1:
         print(f"启用 DataParallel: {torch.cuda.device_count()} 张 GPU")
         student = torch.nn.DataParallel(student)
+    if cfg.get("use_torch_compile") and device.type == "cuda":
+        print("Compiling student model with torch.compile (mode='reduce-overhead')...")
+        student = torch.compile(student, mode="reduce-overhead")
     print("Student model created.")
 
     # 3) 数据加载
