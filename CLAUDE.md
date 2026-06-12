@@ -32,11 +32,11 @@ dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练
 | 路径                     | 用途                                                                           |
 | ------------------------ | ------------------------------------------------------------------------------ |
 | `main.ipynb`             | Jupyter Notebook 入口，按阶段调用各 .py 模块                                   |
-| `scripts/eval_full.py`   | 模型评估脚本（默认 holdout val，--full 切换全量）                              |
+| `scripts/eval_full.py`   | 模型评估脚本（bias 默认独立 evaluation；raw 默认完整 holdout）                 |
 | `scripts/search_bias.py` | Logit bias 网格搜索脚本（预计算 logits，秒级完成）                             |
 | `datasets/`              | 导入的数据集，**只读**，通过 `prepare_data()` 复制到可写目录                   |
 | `results/`               | 训练结果和模型检查点存放处                                                     |
-| `results/checkpoints/`   | 每 epoch 周期备份（保留最近 20 个，自动滚动清理）                               |
+| `results/checkpoints/`   | 完整训练周期备份（默认保留最近 3 个，可用于中断续训）                           |
 | `results/tb_results/`    | TensorBoard 日志存放处                                                         |
 | `_OVERVIEW.md`           | 项目介绍，**从 README.md 自动同步**，请勿手动编辑，修改 README.md 后 pull 即可 |
 | `docs/接口文档.md`                        | 模块 API 接口文档                                                              |
@@ -131,8 +131,11 @@ pip install -r requirements.txt
 # 单张图片推理
 python -m inference.infer <image_path>
 
-# 模型评估（默认 holdout val 15%）
+# 已校准 bias 的独立 evaluation 评估
 python scripts/eval_full.py
+
+# 原始模型完整 holdout val 15% 评估
+python scripts/eval_full.py --bias-profile none
 
 # 全量 60k 评估（含训练样本，仅调试）
 python scripts/eval_full.py --full
@@ -166,7 +169,8 @@ tensorboard --logdir results/tb_results/
 - **SAM 对该任务无效**：SAM rho=0.05 导致 Macro F1 从 0.8931 跌到 0.8744，sunny recall 和 cloudy precision 双降，训练时间翻倍。已移除
 - **cloudy↔sunny 是最大混淆对**：sunny→cloudy 1350（13.5%），rainy→cloudy 1248（12.5%），foggy→cloudy 1231（12.3%）。cloudy 精度仅 0.6877，是核心瓶颈
 - **thundery/snowy 几乎完美**：F1 > 0.96，特征鲜明
-- **MixUp 阶段 Train F1 < Val F1 是正常现象**：因为 Train F1 在混合样本上计算但只与 labels_a 比较，不是 bug
+- **教师训练指标口径**：训练侧记录 `MixUp Weighted F1`（按 λ/(1-λ) 加权混淆矩阵）；验证侧同时记录 EMA Raw/Biased 指标，最佳模型只按 `Val EMA Raw Macro F1` 选择
+- **蒸馏训练指标口径**：训练侧记录增强样本上的 `Augmented F1`；验证侧同时记录 Raw/Biased 指标与 Objective/KD/Feature loss，最佳学生只按 `Val Raw Macro F1` 选择
 
 ## 注意事项
 
@@ -182,7 +186,9 @@ tensorboard --logdir results/tb_results/
 - **Windows**：全量评估时设置 `num_workers=0`，避免 60k 图 DataLoader 共享内存耗尽
 - BF16 autocast 用于训练（RTX 5070 原生支持，无需 GradScaler）
 - TensorBoard 仅使用 SCALARS 标签页（loss/F1/Acc/per-class F1），无 GRAPHS/PROFILE/HISTOGRAMS
-- 四方案配置均在 `config.py` 中：`logit_bias`（推理门槛，最优 `cloudy=0.55, foggy=-0.25`）、`confusion_penalty_weight`（混淆惩罚，三方向 sunny/rainy/foggy→cloudy）、`per_class_label_smoothing`（按类平滑）
+- 教师/学生门槛分别使用 `teacher_logit_bias` / `student_logit_bias`；必须在各自模型上独立搜索，不能复用。新版搜索将 holdout 再分为 calibration/evaluation
+- 训练周期备份格式为 v2，内嵌最佳权重、完整 EMA（含 BN buffers）、DataLoader 状态和 TensorBoard run id；旧版备份不兼容
+- ONNX 自动加载前必须通过 manifest 校验（checkpoint 哈希、类别、架构、输入尺寸、student bias）
 - `active_class_names` = `class_names` - `skip_classes`，推理/ONNX/bias 构建必须用此而非 `class_names`（否则维度错位）
 - 教师模型最终保存到 `results/teacher_best.pth`（Phase 依赖文件在 `results/checkpoints/teacher/`）
 - **Windows**：PowerShell 命令（`Test-Path`、`Remove-Item` 等）需用 `PowerShell` 工具，不要通过 `Bash` 执行

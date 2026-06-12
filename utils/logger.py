@@ -12,10 +12,19 @@ class TrainLogger:
     不会中断训练。
     """
 
-    def __init__(self, log_dir=None, use_tb=False):
+    def __init__(
+        self,
+        log_dir=None,
+        use_tb=False,
+        run_id=None,
+        purge_step=None,
+    ):
         self.use_tb = use_tb
         self.writer = None
         self._tb_available = False
+        self.run_id = run_id or datetime.now().strftime(
+            "%Y%m%d_%H%M%S_%f"
+        )
 
         if use_tb:
             try:
@@ -32,11 +41,13 @@ class TrainLogger:
         if self._tb_available:
             if log_dir is None:
                 log_dir = "results/tb_results"
-            # 在指定目录下创建时间戳子目录，避免重复运行日志混叠
-            log_dir = os.path.join(log_dir, datetime.now().strftime('%Y%m%d_%H%M%S'))
+            log_dir = os.path.join(log_dir, self.run_id)
             os.makedirs(log_dir, exist_ok=True)
             from torch.utils.tensorboard import SummaryWriter
-            self.writer = SummaryWriter(log_dir)
+            writer_kwargs = {}
+            if purge_step is not None:
+                writer_kwargs["purge_step"] = purge_step
+            self.writer = SummaryWriter(log_dir, **writer_kwargs)
             print(f"TensorBoard 日志目录: {log_dir}")
 
         self.start_time = time.time()

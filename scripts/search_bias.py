@@ -1,6 +1,8 @@
-"""Logit Bias 网格搜索 — 在 9k holdout 验证集上搜索最优 bias，无需重新训练。
+"""Logit Bias 网格搜索，无需重新训练。
 
 先预计算全部 logits（一次前向），然后纯 tensor 操作搜索 → 几千个组合秒级完成。
+训练 holdout 会再次固定拆分：只在 calibration split 搜索，在独立 evaluation
+split 上报告一次最终结果，避免用同一批样本选参数并汇报成绩。
 
 两阶段搜索：
   Stage 1: cloudy + sunny 粗搜索（rainy/foggy=0）
@@ -23,21 +25,46 @@ from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import ImageFolder
 from tqdm import tqdm
 from sklearn.metrics import f1_score
-from sklearn.model_selection import train_test_split
 
 from config import CONFIG
 from models.weather_efficientnet import WeatherEfficientNet
 from data.augmentations import get_val_transforms
 from data.dataset import prepare_data
+from utils.data_split import split_bias_holdout_indices
+from utils.logit_bias import infer_bias_profile
 
 
 def compute_macro_f1(logits, labels, bias_tensor):
     """纯 tensor 操作：logits - bias → argmax → macro F1。返回 (macro_f1, per_class_f1)。"""
     adjusted = logits - bias_tensor.unsqueeze(0)
     preds = adjusted.argmax(dim=1).cpu().numpy()
-    macro_f1 = f1_score(labels, preds, average='macro')
-    per_class = f1_score(labels, preds, average=None)
+    class_indices = np.arange(logits.shape[1])
+    macro_f1 = f1_score(
+        labels,
+        preds,
+        labels=class_indices,
+        average='macro',
+        zero_division=0,
+    )
+    per_class = f1_score(
+        labels,
+        preds,
+        labels=class_indices,
+        average=None,
+        zero_division=0,
+    )
     return macro_f1, per_class
+
+
+@torch.no_grad()
+def collect_logits(model, loader, device, description):
+    """一次前向缓存指定 split 的全部 logits 与 labels。"""
+    all_logits = []
+    all_labels = []
+    for images, labels in tqdm(loader, desc=description):
+        all_logits.append(model(images.to(device)).cpu())
+        all_labels.append(labels.cpu())
+    return torch.cat(all_logits), torch.cat(all_labels).numpy()
 
 
 def main():
@@ -48,10 +75,20 @@ def main():
                         help="模型架构（默认: efficientnet_b4）")
     parser.add_argument("--device", default=CONFIG["device"],
                         help=f"设备（默认: {CONFIG['device']}）")
+    parser.add_argument(
+        "--profile",
+        choices=["teacher", "student"],
+        default=None,
+        help="输出 teacher_logit_bias 或 student_logit_bias；默认按模型推断",
+    )
     args = parser.parse_args()
 
     cfg = CONFIG
     device = torch.device(args.device)
+    profile = args.profile or infer_bias_profile(
+        args.model,
+        args.ckpt,
+    )
     print(f"Device: {device}")
     print(f"Checkpoint: {args.ckpt}")
     print(f"Architecture: {args.model}")
@@ -66,32 +103,52 @@ def main():
     model.load_state_dict(torch.load(args.ckpt, weights_only=True, map_location=device))
     model.eval()
 
-    # ---- 加载 holdout 验证集 ----
+    # ---- 加载并拆分 holdout 验证集 ----
     data_root = prepare_data()
     full_dataset = ImageFolder(data_root, transform=get_val_transforms(cfg["img_size"]))
     class_names = full_dataset.classes
     print(f"Data: {len(full_dataset)} images, {len(class_names)} classes: {class_names}")
 
-    indices = np.arange(len(full_dataset))
-    _, val_idx = train_test_split(
-        indices, test_size=cfg["val_split"],
-        stratify=full_dataset.targets, random_state=cfg["seed"],
+    calibration_indices, evaluation_indices = split_bias_holdout_indices(
+        full_dataset.targets,
+        cfg["val_split"],
+        cfg["seed"],
+        cfg["bias_calibration_fraction"],
+        cfg["bias_split_seed"],
     )
-    val_ds = Subset(full_dataset, val_idx)
-    val_loader = DataLoader(val_ds, batch_size=cfg["batch_size"], shuffle=False, num_workers=0)
-    print(f"Holdout val: {len(val_ds)} images ({cfg['val_split']:.0%})")
+    calibration_ds = Subset(full_dataset, calibration_indices)
+    evaluation_ds = Subset(full_dataset, evaluation_indices)
+    calibration_loader = DataLoader(
+        calibration_ds,
+        batch_size=cfg["batch_size"],
+        shuffle=False,
+        num_workers=0,
+    )
+    evaluation_loader = DataLoader(
+        evaluation_ds,
+        batch_size=cfg["batch_size"],
+        shuffle=False,
+        num_workers=0,
+    )
+    print(
+        f"Bias split: calibration={len(calibration_ds)}, "
+        f"evaluation={len(evaluation_ds)}, profile={profile}"
+    )
 
     # ---- 预计算全部 logits + labels（仅一次模型前向） ----
-    print("Pre-computing all logits ...")
-    all_logits, all_labels_list = [], []
-    with torch.no_grad():
-        for images, labels in tqdm(val_loader, desc="Forward"):
-            logits = model(images.to(device)).cpu()
-            all_logits.append(logits)
-            all_labels_list.append(labels if isinstance(labels, torch.Tensor) else torch.tensor(labels))
-
-    logits_cache = torch.cat(all_logits, dim=0)  # (N, C)
-    labels_cache = torch.cat(all_labels_list, dim=0).cpu().numpy()  # (N,)
+    print("Pre-computing calibration/evaluation logits ...")
+    logits_cache, labels_cache = collect_logits(
+        model,
+        calibration_loader,
+        device,
+        "Calibration forward",
+    )
+    evaluation_logits, evaluation_labels = collect_logits(
+        model,
+        evaluation_loader,
+        device,
+        "Evaluation forward",
+    )
     print(f"Cached: logits {list(logits_cache.shape)}, labels {labels_cache.shape}")
 
     # 构建 class_name → index 映射
@@ -101,7 +158,16 @@ def main():
     zero_bias = torch.zeros(len(class_names))
     base_f1, base_per = compute_macro_f1(logits_cache, labels_cache, zero_bias)
     base_per_dict = dict(zip(class_names, base_per))
-    print(f"Baseline (bias=0): Macro F1={base_f1:.4f}, cloudy F1={base_per_dict.get('cloudy',0):.4f}")
+    evaluation_base_f1, evaluation_base_per = compute_macro_f1(
+        evaluation_logits,
+        evaluation_labels,
+        zero_bias,
+    )
+    evaluation_base_per_dict = dict(
+        zip(class_names, evaluation_base_per)
+    )
+    print(f"Calibration baseline: Macro F1={base_f1:.4f}, cloudy F1={base_per_dict.get('cloudy',0):.4f}")
+    print(f"Evaluation baseline:  Macro F1={evaluation_base_f1:.4f}, cloudy F1={evaluation_base_per_dict.get('cloudy',0):.4f}")
 
     # ---- Stage 1: cloudy + sunny 密集搜索 ----
     cloudy_values = np.arange(0.0, 1.05, 0.05)      # 0.0, 0.05, ..., 1.0
@@ -177,7 +243,6 @@ def main():
     print(f"{'Rank':<5} {'cloudy':>8} {'sunny':>8} {'rainy':>8} {'foggy':>8} {'Macro F1':>10} {'cloudy F1':>10}")
     shown = 0
     for r in stage2:
-        b = {"cloudy": r['cv'], "sunny": r['sv'], "rainy": r['rv'], "foggy": r['fv']}
         if r['rv'] == 0.0 and r['fv'] == 0.0:
             continue
         shown += 1
@@ -190,18 +255,29 @@ def main():
     # 选择更优的（S2 最优 vs S1 最优）
     best_bias = best_s2_bias
     best_f1 = best_s2_f1
-    best_per = best_s2_per
+    best_bias_tensor = torch.zeros(len(class_names))
+    for class_name, value in best_bias.items():
+        best_bias_tensor[cls_idx[class_name]] = value
+    evaluation_best_f1, evaluation_best_per_values = compute_macro_f1(
+        evaluation_logits,
+        evaluation_labels,
+        best_bias_tensor,
+    )
+    evaluation_best_per = dict(
+        zip(class_names, evaluation_best_per_values)
+    )
 
     print(f"\n{'='*60}")
     print(f"  ** 最优 Bias 配置 **")
     print(f"{'='*60}")
-    print(f"  Macro F1:  {best_f1:.4f}  (baseline={base_f1:.4f}, Δ={best_f1-base_f1:+.4f})")
-    print(f"  cloudy F1: {best_per['cloudy']:.4f}  (baseline={base_per_dict.get('cloudy',0):.4f}, Δ={best_per['cloudy']-base_per_dict.get('cloudy',0):+.4f})")
+    print(f"  Calibration Macro F1: {best_f1:.4f}  (baseline={base_f1:.4f}, Δ={best_f1-base_f1:+.4f})")
+    print(f"  Evaluation Macro F1:  {evaluation_best_f1:.4f}  (baseline={evaluation_base_f1:.4f}, Δ={evaluation_best_f1-evaluation_base_f1:+.4f})")
+    print(f"  Evaluation cloudy F1: {evaluation_best_per['cloudy']:.4f}  (baseline={evaluation_base_per_dict.get('cloudy',0):.4f}, Δ={evaluation_best_per['cloudy']-evaluation_base_per_dict.get('cloudy',0):+.4f})")
     print(f"  Bias:      {best_bias}")
     print(f"\n  各维度 F1 (baseline → best):")
     for name in class_names:
-        base_v = base_per_dict.get(name, 0)
-        best_v = best_per.get(name, 0)
+        base_v = evaluation_base_per_dict.get(name, 0)
+        best_v = evaluation_best_per.get(name, 0)
         delta = best_v - base_v
         bar = "↑" if delta > 0.001 else ("↓" if delta < -0.001 else "─")
         print(f"    {name:<12s}: {base_v:.4f} → {best_v:.4f}  ({bar} {delta:+.4f})")
@@ -209,18 +285,38 @@ def main():
 
     # 可直接粘贴的配置
     print(f"\n# 粘贴到 config.py：")
-    print(f'CONFIG["logit_bias"] = {json.dumps(best_bias, indent=4)}')
+    print(
+        f'CONFIG["{profile}_logit_bias"] = '
+        f"{json.dumps(best_bias, indent=4)}"
+    )
 
     # 保存完整结果
-    out_path = Path("results/bias_search_results.json")
+    out_path = Path(f"results/bias_search_{profile}.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     output = {
         "checkpoint": args.ckpt,
+        "profile": profile,
         "class_names": class_names,
         "formula": "logits - bias",
-        "baseline": {"macro_f1": round(base_f1, 6), "per_class": {k: round(v, 6) for k, v in base_per_dict.items()}},
-        "best": {"bias": best_bias, "macro_f1": round(best_f1, 6),
-                  "per_class": {k: round(v, 6) for k, v in best_per.items()}},
+        "calibration": {
+            "size": len(calibration_ds),
+            "baseline_macro_f1": round(base_f1, 6),
+            "best_macro_f1": round(best_f1, 6),
+        },
+        "evaluation": {
+            "size": len(evaluation_ds),
+            "baseline_macro_f1": round(evaluation_base_f1, 6),
+            "best_macro_f1": round(evaluation_best_f1, 6),
+            "baseline_per_class": {
+                k: round(v, 6)
+                for k, v in evaluation_base_per_dict.items()
+            },
+            "best_per_class": {
+                k: round(v, 6)
+                for k, v in evaluation_best_per.items()
+            },
+        },
+        "best": {"bias": best_bias},
         "stage1_top10": stage1[:10],
         "stage2_top10": stage2[:10],
     }

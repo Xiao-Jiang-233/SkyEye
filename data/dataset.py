@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import random
 import shutil
 import tempfile
 import zipfile
@@ -13,10 +14,25 @@ from torchvision.datasets import ImageFolder
 
 from config import CONFIG
 from data.augmentations import get_train_transforms, get_val_transforms
+from utils.data_split import split_train_val_indices
 
-_CACHE_SCHEMA_VERSION = 1
+_CACHE_SCHEMA_VERSION = 2
 _MANIFEST_NAME = ".manifest.json"
 _PREPARED_CACHE = {}
+
+
+def _seed_worker(worker_id):
+    """从 DataLoader generator 派生 Python/NumPy worker 随机种子。"""
+    del worker_id
+    worker_seed = torch.initial_seed() % (2 ** 32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+
+
+def _make_generator(seed):
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+    return generator
 
 
 def _normalize_entry(entry):
@@ -585,9 +601,22 @@ def _merge_sources(destination, entries):
 
             copied = 0
             for src_file in files:
+                relative_path = os.path.relpath(
+                    src_file,
+                    src_dir,
+                ).replace("\\", "/")
+                source_key = (
+                    f"{os.path.abspath(entry['path'])}\0{relative_path}"
+                )
+                token = hashlib.sha256(
+                    source_key.encode("utf-8")
+                ).hexdigest()[:16]
+                stem, extension = os.path.splitext(
+                    os.path.basename(src_file)
+                )
                 dst_file = os.path.join(
                     dst_class_dir,
-                    os.path.basename(src_file),
+                    f"{stem}__{token}{extension.lower()}",
                 )
                 if not os.path.exists(dst_file):
                     shutil.copy2(src_file, dst_file)
@@ -632,8 +661,26 @@ def _source_inventory(entries):
                 target_classes,
                 skip_classes,
         ):
+            destination_names = set()
+            for path in files:
+                relative_path = os.path.relpath(
+                    path,
+                    src_dir,
+                ).replace("\\", "/")
+                source_key = (
+                    f"{os.path.abspath(entry['path'])}\0{relative_path}"
+                )
+                token = hashlib.sha256(
+                    source_key.encode("utf-8")
+                ).hexdigest()[:16]
+                stem, extension = os.path.splitext(
+                    os.path.basename(path)
+                )
+                destination_names.add(
+                    f"{stem}__{token}{extension.lower()}"
+                )
             inventory.setdefault(dst_class_name, set()).update(
-                os.path.basename(path) for path in files
+                destination_names
             )
     return inventory
 
@@ -811,13 +858,10 @@ def create_dataloaders(data_root=None, img_size=None, batch_size=None, num_worke
     class_counts = np.bincount(full_dataset.targets, minlength=num_classes)
 
     # 分层划分训练集/验证集
-    from sklearn.model_selection import train_test_split
-    indices = np.arange(len(full_dataset))
-    train_idx, val_idx = train_test_split(
-        indices,
-        test_size=cfg["val_split"],
-        stratify=full_dataset.targets,
-        random_state=cfg["seed"],
+    train_idx, val_idx = split_train_val_indices(
+        full_dataset.targets,
+        cfg["val_split"],
+        cfg["seed"],
     )
 
     # ① Cloudy 过采样 2×（DRW: 仅在后 40% epoch 启用，由 train_teacher 控制）
@@ -860,12 +904,16 @@ def create_dataloaders(data_root=None, img_size=None, batch_size=None, num_worke
     train_loader = DataLoader(
         train_ds, batch_size=bs, shuffle=True,
         num_workers=nw, pin_memory=torch.cuda.is_available(),
-        persistent_workers=(nw > 0),
+        persistent_workers=False,
+        worker_init_fn=_seed_worker,
+        generator=_make_generator(cfg["seed"]),
     )
     val_loader = DataLoader(
         val_ds, batch_size=bs, shuffle=False,
         num_workers=nw, pin_memory=torch.cuda.is_available(),
-        persistent_workers=(nw > 0),
+        persistent_workers=False,
+        worker_init_fn=_seed_worker,
+        generator=_make_generator(cfg["seed"] + 1),
     )
 
     class_names = full_dataset.classes

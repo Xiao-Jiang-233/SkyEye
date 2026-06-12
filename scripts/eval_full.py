@@ -1,10 +1,12 @@
 """评估训练好的模型
 
-默认仅在验证集（15% holdout）上评估，避免训练样本污染。
+默认应用对应模型的 bias，并仅在独立 evaluation split 上评估。
+使用 --bias-profile none 时默认在完整 15% holdout 上评估原始模型。
 使用 --full 可在全部 60k 上评估（含训练样本，仅用于调试）。
 
 用法：
-    python scripts/eval_full.py                                    # val set (holdout, 推荐)
+    python scripts/eval_full.py                                    # bias 独立 evaluation（推荐）
+    python scripts/eval_full.py --bias-profile none                # raw 完整 holdout
     python scripts/eval_full.py --full                             # 全部 60k（含训练样本）
     python scripts/eval_full.py results/student_distilled_best.pth --model efficientnet_b0
 """
@@ -19,12 +21,20 @@ from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import ImageFolder
 from tqdm import tqdm
 from sklearn.metrics import f1_score, classification_report, confusion_matrix
-from sklearn.model_selection import train_test_split
 
 from config import CONFIG
 from models.weather_efficientnet import WeatherEfficientNet
 from data.augmentations import get_val_transforms
 from data.dataset import prepare_data
+from utils.data_split import (
+    split_bias_holdout_indices,
+    split_train_val_indices,
+)
+from utils.logit_bias import (
+    build_logit_bias,
+    get_logit_bias_config,
+    infer_bias_profile,
+)
 
 
 def main():
@@ -41,6 +51,21 @@ def main():
         "--full", action="store_true",
         help="在全部 60k 上评估（含训练样本，仅用于调试；默认仅在 15% holdout 上评估）",
     )
+    parser.add_argument(
+        "--bias-profile",
+        choices=["teacher", "student", "none"],
+        default=None,
+        help="应用哪套 bias；默认根据模型架构自动推断",
+    )
+    parser.add_argument(
+        "--bias-split",
+        choices=["full", "calibration", "evaluation"],
+        default=None,
+        help=(
+            "holdout 评估范围；默认在应用 bias 时用 evaluation，"
+            "关闭 bias 时用 full"
+        ),
+    )
     args = parser.parse_args()
 
     # 自动推断模型架构
@@ -50,6 +75,13 @@ def main():
         model_name = "efficientnet_b0"
     else:
         model_name = "efficientnet_b4"
+    bias_profile = (
+        args.bias_profile
+        or infer_bias_profile(model_name, args.checkpoint)
+    )
+    bias_split = args.bias_split or (
+        "full" if bias_profile == "none" else "evaluation"
+    )
 
     cfg = CONFIG
     device = torch.device(cfg["device"])
@@ -76,16 +108,32 @@ def main():
         eval_dataset = full_dataset
         label = f"全量 {len(full_dataset)} 张"
     else:
-        # 分层划分，与训练时一致，仅评估 holdout 验证集
-        indices = np.arange(len(full_dataset))
-        _, val_idx = train_test_split(
-            indices,
-            test_size=cfg["val_split"],
-            stratify=full_dataset.targets,
-            random_state=cfg["seed"],
+        if bias_split == "full":
+            _, eval_indices = split_train_val_indices(
+                full_dataset.targets,
+                cfg["val_split"],
+                cfg["seed"],
+            )
+        else:
+            calibration_indices, evaluation_indices = (
+                split_bias_holdout_indices(
+                    full_dataset.targets,
+                    cfg["val_split"],
+                    cfg["seed"],
+                    cfg["bias_calibration_fraction"],
+                    cfg["bias_split_seed"],
+                )
+            )
+            eval_indices = (
+                calibration_indices
+                if bias_split == "calibration"
+                else evaluation_indices
+            )
+        eval_dataset = Subset(full_dataset, eval_indices)
+        label = (
+            f"Val {bias_split} {len(eval_indices)} 张"
+            f"（总 holdout={cfg['val_split']:.0%}）"
         )
-        eval_dataset = Subset(full_dataset, val_idx)
-        label = f"Val holdout {len(val_idx)} 张（{cfg['val_split']:.0%}）"
 
     # Windows 全量评估需 num_workers=0（共享内存限制）
     nw = 0
@@ -95,13 +143,22 @@ def main():
 
     # 推理（方案 A：logit bias，与 train_teacher.evaluate 一致）
     all_preds, all_labels = [], []
-    bias_cfg = cfg.get("logit_bias", {})
-    logit_bias = torch.zeros(cfg["num_classes"], device=device)
-    if bias_cfg:
-        for cls_name, val in bias_cfg.items():
-            if cls_name in class_names:
-                logit_bias[class_names.index(cls_name)] = val
-        print(f"Logit bias: {bias_cfg}")
+    bias_cfg = (
+        {}
+        if bias_profile == "none"
+        else get_logit_bias_config(cfg, bias_profile)
+    )
+    logit_bias = (
+        torch.zeros(cfg["num_classes"], device=device)
+        if bias_profile == "none"
+        else build_logit_bias(
+            class_names,
+            cfg,
+            bias_profile,
+            device=device,
+        )
+    )
+    print(f"Logit bias profile: {bias_profile}, values={bias_cfg}")
 
     with torch.no_grad():
         for images, labels in tqdm(loader, desc="Evaluating"):

@@ -12,17 +12,8 @@ from PIL import Image
 import torchvision.transforms as transforms
 
 from config import CONFIG
-
-
-def _build_bias_tensor(class_names, cfg=None):
-    """构建 per-class logit bias 张量（logits - bias）"""
-    bias = torch.zeros(len(class_names))
-    bias_cfg = (cfg or CONFIG).get("logit_bias", {})
-    if bias_cfg:
-        for cls_name, val in bias_cfg.items():
-            if cls_name in class_names:
-                bias[class_names.index(cls_name)] = val
-    return bias
+from utils.artifacts import validate_deployment_artifact
+from utils.logit_bias import build_logit_bias
 
 
 def _get_transform(img_size=380):
@@ -47,11 +38,12 @@ class ONNXPredictor:
 
     def __init__(self, session):
         self.session = session
+        self.input_name = session.get_inputs()[0].name
 
     def __call__(self, tensor):
         """tensor: (1, 3, H, W) on CPU → logits: (1, C)"""
         np_input = tensor.cpu().numpy().astype(np.float32)
-        outputs = self.session.run(None, {'input': np_input})
+        outputs = self.session.run(None, {self.input_name: np_input})
         return torch.from_numpy(outputs[0])
 
     def eval(self):
@@ -118,30 +110,56 @@ def load_model(model_path=None, device=None):
 
     # 显式指定 model_path → 跳过 ONNX，直接走 PyTorch 路径
     explicit_path = model_path is not None
+    invalid_onnx_reasons = []
 
     # 1) 尝试 INT8 ONNX（仅 model_path 未显式指定时）
     if not explicit_path and use_int8 and os.path.exists(int8_path):
-        import onnxruntime as ort
-        session = ort.InferenceSession(
-            int8_path, providers=['CPUExecutionProvider'])
-        print(f"Model loaded: {int8_path}  (ONNX INT8)")
-        return ONNXPredictor(session), "cpu"
+        valid, reasons, _ = validate_deployment_artifact(
+            cfg,
+            int8_path,
+            "int8",
+        )
+        if valid:
+            import onnxruntime as ort
+            session = ort.InferenceSession(
+                int8_path,
+                providers=["CPUExecutionProvider"],
+            )
+            print(f"Model loaded: {int8_path}  (ONNX INT8)")
+            return ONNXPredictor(session), "cpu"
+        invalid_onnx_reasons.extend(reasons)
+        print(f"[警告] 跳过过期 INT8 ONNX: {'; '.join(reasons)}")
 
     # 2) 尝试 FP32 ONNX（仅 model_path 未显式指定时）
     if not explicit_path and os.path.exists(onnx_path):
-        import onnxruntime as ort
-        session = ort.InferenceSession(
-            onnx_path, providers=['CPUExecutionProvider'])
-        print(f"Model loaded: {onnx_path}  (ONNX FP32)")
-        return ONNXPredictor(session), "cpu"
+        valid, reasons, _ = validate_deployment_artifact(
+            cfg,
+            onnx_path,
+            "fp32",
+        )
+        if valid:
+            import onnxruntime as ort
+            session = ort.InferenceSession(
+                onnx_path,
+                providers=["CPUExecutionProvider"],
+            )
+            print(f"Model loaded: {onnx_path}  (ONNX FP32)")
+            return ONNXPredictor(session), "cpu"
+        invalid_onnx_reasons.extend(reasons)
+        print(f"[警告] 跳过过期 FP32 ONNX: {'; '.join(reasons)}")
 
     # 3) PyTorch 回退（显式路径或 ONNX 不存在时）
     from models.weather_efficientnet import WeatherEfficientNet
 
     model_path = model_path or cfg["distilled_ckpt"]
     if not os.path.isfile(model_path):
+        detail = (
+            f"；ONNX 校验失败: {'; '.join(invalid_onnx_reasons)}"
+            if invalid_onnx_reasons
+            else ""
+        )
         raise FileNotFoundError(
-            f"未找到可用 ONNX 模型或 PyTorch 权重: {model_path}"
+            f"未找到可用 ONNX 模型或 PyTorch 权重: {model_path}{detail}"
         )
     model = WeatherEfficientNet(
         model_name=cfg["student_model"],
@@ -153,7 +171,11 @@ def load_model(model_path=None, device=None):
     model.to(device)
     model.eval()
 
-    bias = _build_bias_tensor(cfg["active_class_names"])
+    bias = build_logit_bias(
+        cfg["active_class_names"],
+        cfg,
+        "student",
+    )
     print(f"Model loaded: {model_path}  (PyTorch fallback)")
     return PyTorchPredictor(model, device, bias), device
 
@@ -179,14 +201,15 @@ def predict_image(image_path, model=None, device=None):
         except StopIteration:
             device = "cpu"
 
-    img = Image.open(image_path).convert('RGB')
+    with Image.open(image_path) as image:
+        img = image.convert("RGB")
     transform = _get_transform(CONFIG["img_size"])
     tensor = transform(img).unsqueeze(0)
 
-    logits = model(tensor)
+    logits = _predict_logits(model, tensor, device)
     probs = torch.softmax(logits, dim=1)
 
-    top_k = 3
+    top_k = min(3, probs.size(1))
     top_probs, top_indices = torch.topk(probs, top_k, dim=1)
 
     return {
@@ -199,7 +222,45 @@ def predict_image(image_path, model=None, device=None):
     }
 
 
-def predict_batch(image_paths, model=None, device=None):
+def _predict_logits(model, tensor, device):
+    """兼容 predictor 包装器和直接传入的 nn.Module。"""
+    if isinstance(model, (ONNXPredictor, PyTorchPredictor)):
+        return model(tensor)
+    logits = model(tensor.to(device))
+    return logits.detach().cpu()
+
+
+def _format_batch_results(probs, paths):
+    top_k = min(3, probs.size(1))
+    top_probs, top_indices = torch.topk(probs, top_k, dim=1)
+    class_names = CONFIG["active_class_names"]
+    results = []
+    for row, path in enumerate(paths):
+        results.append({
+            "prediction": class_names[top_indices[row, 0].item()],
+            "confidence": top_probs[row, 0].item(),
+            "top_k": [
+                (
+                    class_names[index.item()],
+                    probability.item(),
+                )
+                for index, probability in zip(
+                    top_indices[row],
+                    top_probs[row],
+                )
+            ],
+            "path": path,
+        })
+    return results
+
+
+@torch.no_grad()
+def predict_batch(
+    image_paths,
+    model=None,
+    device=None,
+    batch_size=None,
+):
     """
     批量预测
 
@@ -207,6 +268,7 @@ def predict_batch(image_paths, model=None, device=None):
         image_paths: list[str] — 图片路径列表
         model: nn.Module/ONNXPredictor/PyTorchPredictor
         device: str
+        batch_size: int — 每次推理的图片数；默认读取 inference_batch_size
 
     Returns:
         list[dict]: 每张图片的预测结果
@@ -219,11 +281,25 @@ def predict_batch(image_paths, model=None, device=None):
         except StopIteration:
             device = "cpu"
 
+    image_paths = list(image_paths)
+    if not image_paths:
+        return []
+    batch_size = batch_size or CONFIG.get("inference_batch_size", 16)
+    if batch_size <= 0:
+        raise ValueError("batch_size 必须大于 0")
+
+    transform = _get_transform(CONFIG["img_size"])
     results = []
-    for path in image_paths:
-        result = predict_image(path, model, device)
-        result["path"] = path
-        results.append(result)
+    for start in range(0, len(image_paths), batch_size):
+        batch_paths = image_paths[start:start + batch_size]
+        tensors = []
+        for path in batch_paths:
+            with Image.open(path) as image:
+                tensors.append(transform(image.convert("RGB")))
+        batch_tensor = torch.stack(tensors)
+        logits = _predict_logits(model, batch_tensor, device)
+        probs = torch.softmax(logits, dim=1)
+        results.extend(_format_batch_results(probs, batch_paths))
 
     return results
 

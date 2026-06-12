@@ -87,12 +87,21 @@ CONFIG = {
         "smog": "foggy",          # 雾霾
         # ---- snowy 的别名（冰雪 / 冻结降水类） ----
         "snow": "snowy",
+        "frost": "snowy",
+        "glaze": "snowy",
         # ---- rainy 的别名 ----
         "rain": "rainy",
         # ---- thundery 的别名（雷暴 / 强对流类） ----
         "thunder": "thundery",
         "thunderstorm": "thundery",
         "lightning": "thundery",  # 闪电
+        "hail": "thundery",
+        # ---- sunny 的补充类别 ----
+        "rainbow": "sunny",
+        # ---- 暂不训练的兜底类别 ----
+        "dew": "other",
+        "rime": "other",
+        "sandstorm": "other",
     },
     # ImageFolder 按字母排序目录，class_names 必须与此一致，否则标签索引错位
     "class_names": sorted(["cloudy", "foggy", "rainy", "snowy", "sunny", "thundery", "other"]),
@@ -101,6 +110,8 @@ CONFIG = {
     "img_size": 380,               # EfficientNet-B4 原生分辨率
     "batch_size": _auto_batch_size(),  # 自适应：≈1GB/样本 @ B4@380
     "val_split": 0.15,             # 验证集比例
+    "bias_calibration_fraction": 0.5,  # holdout 内用于 bias 搜索的比例
+    "bias_split_seed": 43,         # bias calibration/evaluation 二次分层种子
 
     # ---- 教师模型 ----
     "teacher_model": "efficientnet_b4",  # timm 模型名
@@ -129,6 +140,9 @@ CONFIG = {
     "use_grad_scaler": _AMP["use_grad_scaler"],  # FP16 需要 GradScaler 防 underflow
     "use_tb": True,              # TensorBoard 日志（需 pip install tensorboard）
     "num_workers": _auto_num_workers(),  # 自适应：Win→2, Linux→min(4, cpu//2)
+    "training_backup_keep": 3,   # 完整训练周期备份保留数量（含优化器/EMA，文件较大）
+    "teacher_resume_backup": None,  # e.g. results/checkpoints/teacher/teacher_backup_epoch_08.pth
+    "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
     "scheduler": "cosine",        # cosine / plateau
     "label_smoothing": 0.0,  # 关闭：FocalLoss 自带 max-entropy 正则化 (NeurIPS 2020)
     # 且 LS 与 FL 梯度机制冲突 (NeurIPS 2021) + LS 教师损害 KD 软标签 (Müller, NeurIPS 2019)
@@ -142,14 +156,17 @@ CONFIG = {
     "ema_decay": 0.99997,          # EMA 衰减，平滑窗口 ~33k steps ≈ 7 epochs
 
     # ---- Logit Adjustment（方案 A）----
-    # 推理时 logit bias：降低 sunny 门槛，提高 cloudy 门槛
     # bias > 0 → 更难被判为该类；bias < 0 → 更容易被判为该类
-    # bias > 0 → 更难被判为该类（penalize）；bias < 0 → 更容易（boost）
-    # 搜索最优 @ val holdout: cloudy=0.55, foggy=-0.25 (Macro F1 0.8720→0.8770, cloudy F1 0.7138→0.7199)
-    "logit_bias": {
-        "cloudy": 0.55,
-        "foggy": -0.25,
+    # 教师 bias 由 scripts/search_bias.py 在 calibration 子集搜索、evaluation 独立验证。
+    # 搜索日期：2026-06-12，ckpt: results/teacher_best.pth
+    # 学生必须在蒸馏完成后独立搜索，不能复用教师 bias。
+    "teacher_logit_bias": {
+        "cloudy": 0.65,
+        "sunny": 0.0,
+        "rainy": 0.1,
+        "foggy": -0.3,
     },
+    "student_logit_bias": {},
 
     # ---- Cost-Sensitive Loss（方案 B）----
     # 对 cloudy 收容的混淆方向施加额外惩罚（sunny/rainy/foggy → cloudy）
@@ -158,6 +175,7 @@ CONFIG = {
     # ---- 推理 ----
     "inference_device": "cpu",           # 比赛评测用 CPU 推理
     "use_int8_quantization": True,       # CPU 推理时启用 INT8 量化加速
+    "inference_batch_size": 16,          # ONNX 动态 batch 推理批大小
 
     # ---- 路径 ----
     "teacher_ckpt_dir": "results/checkpoints/teacher",
@@ -166,6 +184,7 @@ CONFIG = {
     "distilled_ckpt": "results/student_distilled_best.pth",
     "onnx_path": "results/weather_model.onnx",
     "onnx_int8_path": "results/weather_model_int8.onnx",
+    "onnx_manifest_path": "results/weather_model.manifest.json",
 }
 
 CONFIG["active_class_names"] = [

@@ -44,6 +44,7 @@ class WeatherEfficientNet(nn.Module):
 
         # 中间层特征存储
         self.intermediate_features = {}
+        self._capture_features = False
 
         # 注册 hook 捕获各 stage 输出
         self._register_hooks()
@@ -53,7 +54,8 @@ class WeatherEfficientNet(nn.Module):
 
         def hook_fn(name):
             def fn(_, __, output):
-                self.intermediate_features[name] = output
+                if self._capture_features:
+                    self.intermediate_features[name] = output
             return fn
 
         for i, block in enumerate(self.backbone.blocks):
@@ -74,9 +76,13 @@ class WeatherEfficientNet(nn.Module):
                 logits
         """
         self.intermediate_features = {}
+        self._capture_features = return_features
 
-        # Backbone 前向
-        x = self.backbone.forward_features(x)
+        try:
+            # Backbone 前向
+            x = self.backbone.forward_features(x)
+        finally:
+            self._capture_features = False
 
         # 全局平均池化
         x = F.adaptive_avg_pool2d(x, (1, 1))

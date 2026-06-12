@@ -49,7 +49,7 @@ CPU Inference (ONNX Runtime)
 SkyEye/
 ├── main.ipynb                     # Jupyter Notebook 入口，按顺序执行训练管线
 ├── scripts/
-│   ├── eval_full.py               # 模型评估（默认 holdout val）
+│   ├── eval_full.py               # 模型评估（bias 独立 evaluation / raw holdout）
 │   └── search_bias.py             # Logit bias 网格搜索
 ├── config.py                      # 超参数统一管理 + HF 镜像配置
 ├── data/

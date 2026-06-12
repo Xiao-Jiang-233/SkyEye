@@ -17,6 +17,13 @@ import torch.nn as nn
 
 from config import CONFIG
 from models.weather_efficientnet import WeatherEfficientNet
+from utils.artifacts import (
+    artifact_metadata,
+    create_manifest,
+    load_manifest,
+    write_manifest,
+)
+from utils.logit_bias import build_logit_bias, get_logit_bias_config
 
 
 class LogitBiasWrapper(nn.Module):
@@ -29,17 +36,6 @@ class LogitBiasWrapper(nn.Module):
 
     def forward(self, x):
         return self.model(x) - self.bias
-
-
-def _build_bias_tensor(class_names, cfg=None):
-    """构建 per-class logit bias 张量（与 train_teacher._build_logit_bias 等价）"""
-    bias = torch.zeros(len(class_names))
-    bias_cfg = (cfg or CONFIG).get("logit_bias", {})
-    if bias_cfg:
-        for cls_name, val in bias_cfg.items():
-            if cls_name in class_names:
-                bias[class_names.index(cls_name)] = val
-    return bias
 
 
 def export_to_onnx(model_path, onnx_path=None):
@@ -72,10 +68,17 @@ def export_to_onnx(model_path, onnx_path=None):
     model.eval()
 
     # 烘焙 logit bias 到模型中（确保 ONNX 输出与训练时验证行为一致）
-    bias = _build_bias_tensor(cfg["active_class_names"])
+    bias = build_logit_bias(
+        cfg["active_class_names"],
+        cfg,
+        "student",
+    )
     if bias.any():
         model = LogitBiasWrapper(model, bias.to(device))
-        print(f"✓ Logit bias baked into ONNX model: {cfg.get('logit_bias', {})}")
+        print(
+            "✓ Student logit bias baked into ONNX model: "
+            f"{get_logit_bias_config(cfg, 'student')}"
+        )
 
     dummy_input = torch.randn(1, 3, cfg["img_size"], cfg["img_size"]).to(device)
 
@@ -86,6 +89,7 @@ def export_to_onnx(model_path, onnx_path=None):
         export_params=True,
         opset_version=17,
         do_constant_folding=True,
+        dynamo=False,
         input_names=['input'],
         output_names=['output'],
         dynamic_axes={
@@ -108,10 +112,82 @@ def export_to_onnx(model_path, onnx_path=None):
     except ImportError:
         pass
 
+    manifest = create_manifest(cfg, model_path, onnx_path)
+    write_manifest(cfg["onnx_manifest_path"], manifest)
+    print(f"✓ ONNX manifest saved: {cfg['onnx_manifest_path']}")
     return onnx_path
 
 
-def quantize_to_int8(onnx_path=None, int8_path=None):
+def validate_onnx_pair(onnx_path, int8_path, sample_input=None):
+    """加载并比较 FP32/INT8 输出，返回量化一致性指标。"""
+    cfg = CONFIG
+    if sample_input is None:
+        rng = np.random.default_rng(cfg["seed"])
+        sample_input = rng.standard_normal(
+            (8, 3, cfg["img_size"], cfg["img_size"]),
+            dtype=np.float32,
+        )
+    sample_input = np.asarray(sample_input, dtype=np.float32)
+
+    providers = ["CPUExecutionProvider"]
+    fp32_session = ort.InferenceSession(onnx_path, providers=providers)
+    int8_session = ort.InferenceSession(int8_path, providers=providers)
+    fp32_name = fp32_session.get_inputs()[0].name
+    int8_name = int8_session.get_inputs()[0].name
+    fp32_output = fp32_session.run(None, {fp32_name: sample_input})[0]
+    int8_output = int8_session.run(None, {int8_name: sample_input})[0]
+
+    if fp32_output.shape != int8_output.shape:
+        raise RuntimeError(
+            "INT8 输出形状与 FP32 不一致: "
+            f"{fp32_output.shape} != {int8_output.shape}"
+        )
+    if not np.isfinite(fp32_output).all() or not np.isfinite(int8_output).all():
+        raise RuntimeError("FP32/INT8 ONNX 输出包含 NaN 或 Inf")
+
+    numerator = np.sum(fp32_output * int8_output, axis=1)
+    denominator = (
+        np.linalg.norm(fp32_output, axis=1)
+        * np.linalg.norm(int8_output, axis=1)
+    )
+    cosine = np.divide(
+        numerator,
+        denominator,
+        out=np.ones_like(numerator),
+        where=denominator > 0,
+    )
+    result = {
+        "samples": int(sample_input.shape[0]),
+        "mean_cosine_similarity": float(np.mean(cosine)),
+        "max_abs_error": float(
+            np.max(np.abs(fp32_output - int8_output))
+        ),
+        "top1_agreement": float(
+            np.mean(
+                fp32_output.argmax(axis=1)
+                == int8_output.argmax(axis=1)
+            )
+        ),
+    }
+    if result["mean_cosine_similarity"] < 0.95:
+        raise RuntimeError(
+            "INT8 与 FP32 输出相似度过低: "
+            f"{result['mean_cosine_similarity']:.4f}"
+        )
+    print(
+        "INT8 validation: "
+        f"cos={result['mean_cosine_similarity']:.4f}, "
+        f"top1={result['top1_agreement']:.2%}, "
+        f"max_abs={result['max_abs_error']:.4f}"
+    )
+    return result
+
+
+def quantize_to_int8(
+    onnx_path=None,
+    int8_path=None,
+    validation_input=None,
+):
     """
     对 FP32 ONNX 模型进行 INT8 动态量化（CPU 推理加速 2-4×）
 
@@ -137,11 +213,23 @@ def quantize_to_int8(onnx_path=None, int8_path=None):
     print(f"✓ INT8 model saved: {int8_path}")
 
     # 打印压缩效果
-    import os
     fp32_size = os.path.getsize(onnx_path) / 1024 / 1024
     int8_size = os.path.getsize(int8_path) / 1024 / 1024
     print(f"  FP32 size: {fp32_size:.1f} MB → INT8 size: {int8_size:.1f} MB ({int8_size/fp32_size*100:.0f}%)")
 
+    validation = validate_onnx_pair(
+        onnx_path,
+        int8_path,
+        validation_input,
+    )
+    manifest = load_manifest(cfg["onnx_manifest_path"])
+    if manifest is None:
+        raise RuntimeError("量化前缺少有效 ONNX manifest，请先重新导出 FP32")
+    manifest.setdefault("artifacts", {})["int8"] = artifact_metadata(
+        int8_path
+    )
+    manifest["int8_validation"] = validation
+    write_manifest(cfg["onnx_manifest_path"], manifest)
     return int8_path
 
 
@@ -168,13 +256,14 @@ def benchmark_cpu(onnx_path=None, int8_path=None, warmup=20, runs=100):
 
     # --- FP32 ---
     session_fp32 = ort.InferenceSession(onnx_path, providers=providers)
+    fp32_input_name = session_fp32.get_inputs()[0].name
     for _ in range(warmup):
-        _ = session_fp32.run(None, {'input': dummy})
+        _ = session_fp32.run(None, {fp32_input_name: dummy})
 
     times = []
     for _ in range(runs):
         start = time.perf_counter()
-        _ = session_fp32.run(None, {'input': dummy})
+        _ = session_fp32.run(None, {fp32_input_name: dummy})
         times.append(time.perf_counter() - start)
 
     fp32_ms = np.mean(times) * 1000
@@ -185,13 +274,14 @@ def benchmark_cpu(onnx_path=None, int8_path=None, warmup=20, runs=100):
     # --- INT8 ---
     if int8_path:
         session_int8 = ort.InferenceSession(int8_path, providers=providers)
+        int8_input_name = session_int8.get_inputs()[0].name
         for _ in range(warmup):
-            _ = session_int8.run(None, {'input': dummy})
+            _ = session_int8.run(None, {int8_input_name: dummy})
 
         times = []
         for _ in range(runs):
             start = time.perf_counter()
-            _ = session_int8.run(None, {'input': dummy})
+            _ = session_int8.run(None, {int8_input_name: dummy})
             times.append(time.perf_counter() - start)
 
         int8_ms = np.mean(times) * 1000

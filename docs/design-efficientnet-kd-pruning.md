@@ -116,7 +116,7 @@ weather_model_int8.onnx → CPU 推理
 
 | 方案 | 实现 | 生效位置 |
 |------|------|----------|
-| A: Logit Adjustment | `logit_bias: {sunny: -0.5, cloudy: 0.3}` | evaluate() + eval_full |
+| A: Logit Adjustment | 教师/学生分别使用 `teacher_logit_bias` / `student_logit_bias` | evaluate() + eval_full + ONNX |
 | B: Cost-Sensitive Loss | ConfusionPenaltyLoss 包装 FocalLoss，惩罚 sunny→cloudy | Phase 2 |
 | C: Sunny Oversampling | Phase 2 对 sunny 也做 2× 过采样 | Phase 2 数据加载 |
 | D: Per-Class Smoothing | sunny/cloudy 用 ε=0.1，其他类为 0 | Phase 1+2 FocalLoss |
@@ -160,7 +160,8 @@ PyTorch B0 (.pth)
 | `focal_gamma` | 1.0 | cloudy 梯度 |
 | `mixup_alpha` | 0.2 | Phase 1+2 全程开启 |
 | `per_class_label_smoothing` | sunny/cloudy=0.1 | 方案 D：易混淆类更高平滑 |
-| `logit_bias` | sunny=-0.5, cloudy=+0.3 | 方案 A：推理时调整判定门槛 |
+| `teacher_logit_bias` | 独立校准 | 教师验证/评估门槛；仅在 calibration split 搜索 |
+| `student_logit_bias` | 独立校准 | 学生验证/推理门槛；不可复用教师 bias |
 | `confusion_penalty_weight` | 0.3 | 方案 B：sunny→cloudy 额外惩罚 |
 | `sam_rho` | 0.05 | 后 5 epoch |
 | `ema_decay` | 0.99997 | ~33k steps |
@@ -205,6 +206,6 @@ SkyEye/
 │   └── logger.py                   # TensorBoard SCALARS
 └── results/
     ├── teacher_best.pth
-    ├── checkpoints/                # 每 epoch 周期备份 × 20
+    ├── checkpoints/                # 完整训练周期备份，滚动保留最近 3 份
     └── tb_results/
 ```
