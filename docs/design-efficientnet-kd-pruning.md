@@ -64,9 +64,9 @@
 
 ```
 EfficientNet-B4 (教师, 380px)
-    │ FocalLoss + MixUp + EMA + DRW + ConfusionPenalty + LogitAdj
+    │ CrossEntropy + MixUp + EMA + Sunny Oversampling
     ▼
-teacher_best.pth (当前: Macro F1 0.8941)
+teacher_best.pth (当前: Holdout Raw Macro F1 0.8735)
     │ 知识蒸馏 (KL + Feature MSE, T=4, α=0.7)
     ▼
 EfficientNet-B0 (学生, 蒸馏后)
@@ -101,7 +101,7 @@ weather_model_int8.onnx → CPU 推理
 - **图像预处理管线化**：numpy/opencv 批量 Resize→CenterCrop→Normalize
 - 如果还不够：**轻量剪枝 20-25%**（一次性 L2 结构化剪枝 + 10 epoch 微调）
 
-## 五、训练策略（保持不变）
+## 五、训练策略
 
 ### 5.1 教师训练（EfficientNet-B4, 380px）
 
@@ -109,19 +109,19 @@ weather_model_int8.onnx → CPU 推理
 
 | 阶段 | Epochs | 策略 |
 |------|--------|------|
-| Phase 1 | 1-9 | 标准采样 + MixUp α=0.2 + Per-Class Label Smoothing |
-| Phase 2 | 10-15 | DRW cloudy 2× + sunny 2× + ConfusionPenaltyLoss + Per-Class Smoothing |
+| Phase 1 | 1-9 | 标准采样 + CrossEntropy + MixUp α=0.1 |
+| Phase 2 | 10-15 | sunny 2× + CrossEntropy + MixUp α=0.1 + 低 LR |
 
 **sunny→cloudy 混淆四方案**：
 
 | 方案 | 实现 | 生效位置 |
 |------|------|----------|
 | A: Logit Adjustment | 教师/学生分别使用 `teacher_logit_bias` / `student_logit_bias` | evaluate() + eval_full + ONNX |
-| B: Cost-Sensitive Loss | ConfusionPenaltyLoss 包装 FocalLoss，惩罚 sunny→cloudy | Phase 2 |
-| C: Sunny Oversampling | Phase 2 对 sunny 也做 2× 过采样 | Phase 2 数据加载 |
-| D: Per-Class Smoothing | sunny/cloudy 用 ε=0.1，其他类为 0 | Phase 1+2 FocalLoss |
+| B: Cost-Sensitive Loss | 已关闭；消融无稳定收益 | 可选实验 |
+| C: Sunny Oversampling | Phase 2 对 sunny 做 2× 过采样 | Phase 2 数据加载 |
+| D: Per-Class Smoothing | 已关闭；避免与 MixUp 重复软化 | 可选实验 |
 
-效果：sunny→cloudy 混淆从 2004 降至 1478（-26%），sunny recall 0.78→0.84，Macro F1 0.8931→0.8941。
+历史组合曾降低 sunny→cloudy 混淆，但在独立消融中 ConfusionPenalty 未体现稳定收益；当前仅保留已验证有效的 sunny 过采样，其他定向损失默认关闭。
 
 ### 5.2 知识蒸馏（B4 → B0）
 
@@ -157,14 +157,15 @@ PyTorch B0 (.pth)
 | `batch_size` | 8 | RTX 5070 8GB |
 | `num_classes` | 6 | cloudy/foggy/rainy/snowy/sunny/thundery |
 | `teacher_lr` | 5e-5 | 保守 LR |
-| `focal_gamma` | 1.0 | cloudy 梯度 |
-| `mixup_alpha` | 0.2 | Phase 1+2 全程开启 |
-| `per_class_label_smoothing` | sunny/cloudy=0.1 | 方案 D：易混淆类更高平滑 |
-| `teacher_logit_bias` | 独立校准 | 教师验证/评估门槛；仅在 calibration split 搜索 |
-| `student_logit_bias` | 独立校准 | 学生验证/推理门槛；不可复用教师 bias |
-| `confusion_penalty_weight` | 0.3 | 方案 B：sunny→cloudy 额外惩罚 |
-| `sam_rho` | 0.05 | 后 5 epoch |
-| `ema_decay` | 0.99997 | ~33k steps |
+| `use_focal_loss` | false | 六类均衡且存在冲突标签，默认使用 CrossEntropy |
+| `focal_gamma` | 1.0 | 仅在重新启用 FocalLoss 时生效 |
+| `mixup_alpha` | 0.1 | 唯一软标签正则；消融实验最优 |
+| `per_class_label_smoothing` | `{}` | 当前关闭 |
+| `teacher_logit_bias` | `{}` | 独立 evaluation 无收益，当前关闭 |
+| `student_logit_bias` | `{}` | 默认关闭；蒸馏后仅在独立 evaluation 有收益时启用 |
+| `confusion_penalty_weight` | 0.0 | 当前关闭；避免与 sunny 过采样重复校正 |
+| `sam_rho` | 0.05 | 已移除，仅保留历史记录 |
+| `ema_decay` | 0.9999 | 每轮仅验证 EMA，并按 EMA Raw Macro F1 选优 |
 | `kd_temperature` | 4.0 | |
 | `kd_alpha` | 0.7 | |
 | `label_smoothing` | 0.0 | |
@@ -175,7 +176,7 @@ PyTorch B0 (.pth)
 
 | 阶段 | 模型 | Macro F1（预期） | Macro F1（实际） | 备注 |
 |------|------|:---:|:---:|------|
-| Teacher | EfficientNet-B4 | ~0.88 | **0.8941** | 已完成 |
+| Teacher | EfficientNet-B4 | ~0.88 | **0.8735** | 固定 15% Holdout Raw |
 | KD 蒸馏 | B0 distilled | ~0.85 | — | 待训练 |
 | +INT8 量化 | ONNX INT8 | ~0.85 | — | 精度基本无损 |
 | +轻量剪枝(可选) | B0 pruned 25% | ~0.84 | — | 仅速度需要时启用 |
@@ -195,7 +196,7 @@ SkyEye/
 │   ├── weather_efficientnet.py     # EfficientNet 封装
 │   └── distill_wrapper.py          # 蒸馏训练器
 ├── training/
-│   ├── train_teacher.py            # 教师训练（FocalLoss+MixUp+EMA+DRW+ConfusionPenalty+LogitAdj）
+│   ├── train_teacher.py            # 教师训练（CrossEntropy+MixUp+EMA+Sunny Oversampling）
 │   ├── distill_student.py          # 知识蒸馏
 │   └── prune_finetune.py           # 剪枝 + 微调（可选）
 ├── inference/

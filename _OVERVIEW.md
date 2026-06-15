@@ -59,7 +59,7 @@ SkyEye/
 │   ├── weather_efficientnet.py    # EfficientNet 封装 + 中间层 hook
 │   └── distill_wrapper.py         # 软标签 + 特征蒸馏训练器
 ├── training/
-│   ├── train_teacher.py           # 教师训练 (FocalLoss + MixUp + EMA + DRW + ConfusionPenalty + LogitAdj)
+│   ├── train_teacher.py           # 教师训练 (CrossEntropy + MixUp + EMA + Sunny Oversampling)
 │   └── distill_student.py         # 知识蒸馏入口
 ├── inference/
 │   ├── export_onnx.py             # ONNX 导出 + INT8 量化 + CPU 测速
