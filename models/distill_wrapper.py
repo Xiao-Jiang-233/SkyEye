@@ -20,8 +20,6 @@ from config import CONFIG
 from utils.checkpoint import (
     TRAINING_BACKUP_VERSION,
     atomic_torch_save,
-    capture_dataloader_state,
-    capture_random_state,
     load_training_backup,
     prune_training_backups,
     restore_dataloader_state,
@@ -672,41 +670,37 @@ class DistillationTrainer:
                     f"F1={best_f1:.4f}"
                 )
 
-            # 完整训练周期备份
-            backup_path = os.path.join(
-                ckpt_dir,
-                f"distill_backup_epoch_{global_epoch:02d}.pth",
-            )
-            atomic_torch_save({
-                "backup_version": TRAINING_BACKUP_VERSION,
-                "kind": "distill_training",
-                "completed_epoch": global_epoch,
-                "next_epoch_index": global_epoch,
-                "best_f1": best_f1,
-                "best_metric": "val_macro_f1",
-                "best_student_state": best_student_state,
-                "class_names": list(self.class_names),
-                "model_name": self.cfg["student_model"],
-                "num_classes": self.cfg["num_classes"],
-                "total_epochs": self.cfg["kd_epochs"],
-                "training_config": self._resume_config(),
-                "student_state": unwrap_model(self.student).state_dict(),
-                "teacher_state": unwrap_model(self.teacher).state_dict(),
-                "projector_state": self.proj_layers.state_dict(),
-                "optimizer_state": optimizer.state_dict(),
-                "scheduler_state": scheduler.state_dict(),
-                "scaler_state": (
-                    self.scaler.state_dict()
-                    if self.scaler is not None
-                    else None
-                ),
-                "random_state": capture_random_state(),
-                "dataloader_state": capture_dataloader_state(
-                    train_loader,
-                    val_loader,
-                ),
-                "log_run_id": logger.run_id,
-            }, backup_path)
+            # 轻量续训备份（每 N 轮 + 最后一轮）
+            interval = self.cfg.get("training_backup_interval", 5)
+            if epoch % interval == 0 or epoch == self.cfg["kd_epochs"] - 1:
+                backup_path = os.path.join(
+                    ckpt_dir,
+                    f"distill_backup_epoch_{epoch:02d}.pth",
+                )
+                atomic_torch_save({
+                    "backup_version": TRAINING_BACKUP_VERSION,
+                    "kind": "distill_training",
+                    "completed_epoch": global_epoch,
+                    "next_epoch_index": global_epoch,
+                    "best_f1": best_f1,
+                    "best_metric": "val_macro_f1",
+                    "best_student_state": best_student_state,
+                    "class_names": list(self.class_names),
+                    "model_name": self.cfg["student_model"],
+                    "num_classes": self.cfg["num_classes"],
+                    "total_epochs": self.cfg["kd_epochs"],
+                    "training_config": self._resume_config(),
+                    "student_state": unwrap_model(self.student).state_dict(),
+                    "projector_state": self.proj_layers.state_dict(),
+                    "optimizer_state": optimizer.state_dict(),
+                    "scheduler_state": scheduler.state_dict(),
+                    "log_run_id": logger.run_id,
+                }, backup_path)
+                prune_training_backups(
+                    ckpt_dir,
+                    "distill_backup_epoch_",
+                    self.cfg.get("training_backup_keep", 3),
+                )
             prune_training_backups(
                 ckpt_dir,
                 "distill_backup_epoch_",

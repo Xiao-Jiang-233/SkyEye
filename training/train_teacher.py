@@ -26,8 +26,6 @@ from data.dataset import create_dataloaders
 from utils.checkpoint import (
     TRAINING_BACKUP_VERSION,
     atomic_torch_save,
-    capture_dataloader_state,
-    capture_random_state,
     load_training_backup,
     prune_training_backups,
     restore_dataloader_state,
@@ -293,46 +291,41 @@ def _save_training_backup(
         ema,
         optimizer,
         scheduler,
-        scaler,
         ckpt_dir,
         epoch,
         best_f1,
         best_model_state,
         class_names,
         cfg,
-        train_loader,
-        val_loader,
         log_run_id,
 ):
-    """保存可继续训练的完整周期备份。"""
-    completed_epoch = epoch + 1
+    """轻量续训备份（每 N 轮 + 最后一轮），仅 model + optimizer + scheduler。"""
+    total = cfg["teacher_epochs"]
+    interval = cfg.get("training_backup_interval", 5)
+    if epoch % interval != 0 and epoch != total - 1:
+        return
+
+    completed_epochs = epoch + 1
     path = os.path.join(
         ckpt_dir,
-        f"teacher_backup_epoch_{completed_epoch:02d}.pth",
+        f"teacher_backup_epoch_{epoch:02d}.pth",
     )
     payload = {
         "backup_version": TRAINING_BACKUP_VERSION,
         "kind": "teacher_training",
-        "completed_epoch": completed_epoch,
-        "next_epoch_index": completed_epoch,
+        "completed_epoch": completed_epochs,
+        "next_epoch_index": completed_epochs,
         "best_f1": best_f1,
         "best_metric": "val_ema_macro_f1",
         "best_model_state": best_model_state,
         "class_names": list(class_names),
         "model_name": cfg["teacher_model"],
         "num_classes": cfg["num_classes"],
-        "total_epochs": cfg["teacher_epochs"],
+        "total_epochs": total,
         "training_config": _teacher_resume_config(cfg),
         "model_state": unwrap_model(model).state_dict(),
         "optimizer_state": optimizer.state_dict(),
         "scheduler_state": scheduler.state_dict(),
-        "ema_state": ema.state_dict(),
-        "scaler_state": scaler.state_dict() if scaler is not None else None,
-        "random_state": capture_random_state(),
-        "dataloader_state": capture_dataloader_state(
-            train_loader,
-            val_loader,
-        ),
         "log_run_id": log_run_id,
     }
     atomic_torch_save(payload, path)
@@ -341,7 +334,7 @@ def _save_training_backup(
         "teacher_backup_epoch_",
         cfg.get("training_backup_keep", 3),
     )
-    print(f"  训练周期备份: {path}")
+    print(f"  ✓ 训练周期备份: {path}")
 
 
 def _capture_ema_model_state(model, ema):
@@ -411,7 +404,8 @@ def _restore_teacher_training(
     unwrap_model(teacher).load_state_dict(backup["model_state"])
     optimizer.load_state_dict(backup["optimizer_state"])
     scheduler.load_state_dict(backup["scheduler_state"])
-    ema.load_state_dict(backup["ema_state"])
+    if "ema_state" in backup:
+        ema.load_state_dict(backup["ema_state"])
 
     scaler_state = backup.get("scaler_state")
     if scaler_state is not None:
@@ -715,15 +709,12 @@ def train_teacher(resume_path=None):
             ema,
             optimizer,
             scheduler,
-            scaler,
             ckpt_dir,
             epoch,
             best_f1,
             best_model_state,
             class_names,
             cfg,
-            train_loader,
-            val_loader,
             logger.run_id,
         )
 

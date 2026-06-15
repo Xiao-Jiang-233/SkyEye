@@ -147,7 +147,8 @@ CONFIG = {
     "num_workers": _auto_num_workers(),  # 自适应：Win→4, Linux→min(8, cpu//2)
     "prefetch_factor": 4,          # DataLoader 预取队列深度（默认 2），加大让 GPU 不等 CPU
     "use_channels_last": True,     # NHWC 内存格式 → tensor core 吞吐 +10-20%（仅 CUDA 生效）
-    "training_backup_keep": 3,   # 完整训练周期备份保留数量（含优化器/EMA，文件较大）
+    "training_backup_interval": 5,  # 每隔 N 轮保存完整备份（续训用）
+    "training_backup_keep": 3,      # 完整备份滚动保留份数
     "teacher_resume_backup": None,  # e.g. results/checkpoints/teacher/teacher_backup_epoch_08.pth
     "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
     "label_smoothing": 0.0,      # MixUp 已提供软标签正则，避免重复平滑
