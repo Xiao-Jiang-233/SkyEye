@@ -63,39 +63,40 @@
 ### 4.1 整体流程
 
 ```
-EfficientNet-B4 (教师, 380px)
+ConvNeXt-Small (教师, 384px)
     │ CrossEntropy + MixUp + EMA + Sunny Oversampling
     ▼
 teacher_best.pth (当前: Holdout Raw Macro F1 0.8735)
-    │ 知识蒸馏 (KL + Feature MSE, T=4, α=0.7)
+    │ DKD (TCKD + NCKD) + Feature MSE
     ▼
-EfficientNet-B0 (学生, 蒸馏后)
-    │ ONNX 导出 (opset=13) → INT8 动态量化
+MobileNetV4-Conv-Medium (学生, 256px, 蒸馏后)
+    │ ONNX 导出 (opset=17, FP32)
     ▼
-weather_model_int8.onnx → CPU 推理
+weather_model.onnx → CPU 推理
 ```
 
-**剪枝变为可选**：如果 INT8 B0 推理速度已满足要求，不剪枝（省精度）。仅在需要争速度排名时做轻量剪枝。
+**剪枝与量化均为可选实验**：默认部署 MobileNetV4 FP32 ONNX。动态 INT8 在当前 Ryzen/ORT 环境中显著减速，不能作为默认路径。
 
 ### 4.2 剪枝策略调整
 
 | 项 | 旧 | 新 |
 |----|----|----|
 | 是否必要 | 是（为 ≤3M）| **否**（无参数限制）|
-| 触发条件 | 默认执行 | **仅当 INT8 B0 推理速度不够时** |
+| 触发条件 | 默认执行 | **仅当 FP32 ONNX 在目标低配 CPU 上超时** |
 | 剪枝率 | 40% | **20-25%**（轻量，保精度） |
 | 方式 | 渐进式 2 轮 | **一次性**（中等剪枝率下一次性和渐进等价）|
 
 原因：
 1. F1 是主排序指标，剪枝丢的每一分都可能直接拉低排名
-2. INT8 量化已大幅加速 CPU 推理，B0 ~4M 原样部署没有问题
+2. MobileNetV4-Medium@256 的 FP32 ONNX 已有较高 CPU 吞吐
 3. 速度 tiebreaker 只在 F1 相同时触发，优先级低
 
 ### 4.3 推理速度优化（tiebreaker 相关）
 
 即使不剪枝，以下手段也能有效加速 CPU 推理：
 
-- **INT8 动态量化**：2-4× 加速，精度损失极小
+- **FP32 ONNX 图优化**：当前默认且实测最快
+- **静态 INT8/QAT**：仅在真实数据校准和目标 CPU 实测后考虑；不使用动态 INT8
 - **ONNX Runtime 线程数调优**：匹配评测 CPU 核数
 - **批处理推理**：一次喂多张图，减少 Python 循环和 ONNX session 调用开销
 - **图像预处理管线化**：numpy/opencv 批量 Resize→CenterCrop→Normalize
@@ -103,14 +104,14 @@ weather_model_int8.onnx → CPU 推理
 
 ## 五、训练策略
 
-### 5.1 教师训练（EfficientNet-B4, 380px）
+### 5.1 教师训练（ConvNeXt-Small, 384px）
 
-训练不限时，当前 15 epoch 方案（P1: 9 + P2: 6）。SAM 已移除（实验证明导致 F1 从 0.8931 跌至 0.8744）。
+训练不限时，当前 20 epoch 方案（P1: 12 + P2: 8）。P2 占后 40%，用于 sunny 过采样后的边界校准。SAM 已移除（实验证明导致 F1 从 0.8931 跌至 0.8744）。
 
 | 阶段 | Epochs | 策略 |
 |------|--------|------|
-| Phase 1 | 1-9 | 标准采样 + CrossEntropy + MixUp α=0.1 |
-| Phase 2 | 10-15 | sunny 2× + CrossEntropy + MixUp α=0.1 + 低 LR |
+| Phase 1 | 1-12 | 标准采样 + CrossEntropy + MixUp α=0.1；前 2 轮 LR warmup |
+| Phase 2 | 13-20 | sunny 2× + CrossEntropy + MixUp α=0.1 + 低 LR |
 
 **sunny→cloudy 混淆四方案**：
 
@@ -123,15 +124,16 @@ weather_model_int8.onnx → CPU 推理
 
 历史组合曾降低 sunny→cloudy 混淆，但在独立消融中 ConfusionPenalty 未体现稳定收益；当前仅保留已验证有效的 sunny 过采样，其他定向损失默认关闭。
 
-### 5.2 知识蒸馏（B4 → B0）
+### 5.2 知识蒸馏（ConvNeXt-Small → MobileNetV4-Medium）
 
 ```
-Loss = α × KL(soft_S, soft_T) × T²
-     + (1-α) × CE(student, labels)
-     + β × MSE(proj(feat_S), feat_T)
+Loss = CE(student, labels)
+     + warmup × [α × TCKD + β × NCKD]
+     + feature_weight × MSE(proj(feat_S), feat_T)
 ```
 
-参数：T=4, α=0.7, β=0.1, epochs=15, lr=1e-3
+参数：T=4, α=1, β=8, DKD warmup=4, feature_weight=0.1,
+epochs=20, lr=3e-4, LR warmup=2
 
 ### 5.3 可选：轻量剪枝（仅当需要时）
 
@@ -153,10 +155,12 @@ PyTorch B0 (.pth)
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| `img_size` | 380 | B4 原生分辨率 |
+| `teacher_img_size` | 384 | ConvNeXt-Small 预训练分辨率 |
+| `student_img_size` | 256 | MobileNetV4 学生与部署分辨率 |
 | `batch_size` | 8 | RTX 5070 8GB |
 | `num_classes` | 6 | cloudy/foggy/rainy/snowy/sunny/thundery |
-| `teacher_lr` | 5e-5 | 保守 LR |
+| `teacher_lr` | 3e-5 | 预训练 ConvNeXt backbone 学习率 |
+| `teacher_head_lr` | 3e-4 | 新初始化线性分类头学习率（10×） |
 | `use_focal_loss` | false | 六类均衡且存在冲突标签，默认使用 CrossEntropy |
 | `focal_gamma` | 1.0 | 仅在重新启用 FocalLoss 时生效 |
 | `mixup_alpha` | 0.1 | 唯一软标签正则；消融实验最优 |
@@ -165,9 +169,11 @@ PyTorch B0 (.pth)
 | `student_logit_bias` | `{}` | 默认关闭；蒸馏后仅在独立 evaluation 有收益时启用 |
 | `confusion_penalty_weight` | 0.0 | 当前关闭；避免与 sunny 过采样重复校正 |
 | `sam_rho` | 0.05 | 已移除，仅保留历史记录 |
-| `ema_decay` | 0.9999 | 每轮仅验证 EMA，并按 EMA Raw Macro F1 选优 |
-| `kd_temperature` | 4.0 | |
-| `kd_alpha` | 0.7 | |
+| `ema_decay` | 0.99993 | 半衰期约 1.8-2.1 epoch；按 EMA Raw Macro F1 选优 |
+| `dkd_temperature` | 4.0 | DKD 温度 |
+| `dkd_alpha` | 1.0 | TCKD 权重 |
+| `dkd_beta` | 8.0 | NCKD 权重 |
+| `dkd_warmup_epochs` | 4 | 前 4 轮升权，保留 17 轮完整 DKD |
 | `label_smoothing` | 0.0 | |
 | `prune_ratio` | 0.25（可选）| 仅速度需要时启用 |
 | `prune_iterations` | 1（可选）| 一次性剪枝 |
@@ -176,9 +182,10 @@ PyTorch B0 (.pth)
 
 | 阶段 | 模型 | Macro F1（预期） | Macro F1（实际） | 备注 |
 |------|------|:---:|:---:|------|
-| Teacher | EfficientNet-B4 | ~0.88 | **0.8735** | 固定 15% Holdout Raw |
-| KD 蒸馏 | B0 distilled | ~0.85 | — | 待训练 |
-| +INT8 量化 | ONNX INT8 | ~0.85 | — | 精度基本无损 |
+| Historical Teacher | EfficientNet-B4 | ~0.88 | **0.8735** | 旧架构固定 15% Holdout Raw |
+| Teacher | ConvNeXt-Small@384 | — | — | 待重新训练 |
+| KD 蒸馏 | MobileNetV4-Medium@256 | — | — | 待训练 |
+| ONNX | FP32 CPU | — | — | 动态 INT8 默认关闭 |
 | +轻量剪枝(可选) | B0 pruned 25% | ~0.84 | — | 仅速度需要时启用 |
 
 ## 九、目录结构（不变）

@@ -7,9 +7,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 项目名：**SkyEye**，天气图片分类任务。`class_names` 共 7 类（6 核心天气类 + `other` 兜底类），当前训练 6 类（`skip_classes: ["other"]`）。
 dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练（补充数据集仅 ~700~1200 张，样本量不足）。
-技术方案：EfficientNet-B4（教师）→ 知识蒸馏 → EfficientNet-B0（学生）→ ONNX 导出 → INT8 量化。
+技术方案：ConvNeXt-Small@384（教师）→ DKD + 多尺度特征蒸馏 → MobileNetV4-Conv-Medium@256（学生）→ ONNX FP32。
 比赛约束：GPU 训练 → CPU 推理，推理总时限 70 分钟（训练本地不限时）。评分 Macro F1 × 100，同分按推理速度排名。规则详见 [docs/competition-rules.md](docs/competition-rules.md) 和 [docs/competition-faq.md](docs/competition-faq.md)。
-当前教师最优：**Macro F1 0.8735 / Acc 87.27%**（固定 15% Holdout、9000 张、无 Bias），瓶颈在 cloudy 与 rainy/sunny/foggy 的混淆。该 checkpoint 来自上一版损失/EMA 配置；当前默认策略需重新训练验证。
+历史 EfficientNet-B4 教师最优：**Macro F1 0.8735 / Acc 87.27%**（固定 15% Holdout、9000 张、无 Bias）。当前 ConvNeXt-Small 教师尚未训练，不能把该分数视为新架构结果。
 设计文档：[docs/design-efficientnet-kd-pruning.md](docs/design-efficientnet-kd-pruning.md)
 
 ## 开发环境
@@ -20,7 +20,7 @@ dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练
 - **运行时环境**: Python 3.13.x | PyTorch 2.12.0+cu130 | CUDA
 - **虚拟环境**: `.venv/`（已在 `.gitignore` 中排除）
 - 开发方式：纯模块化 `.py` 文件，`main.ipynb` 作为 Jupyter 入口
-- 模块结构：`config.py`（超参数）→ `data/`（加载+增强）→ `models/`（EfficientNet封装+蒸馏）→ `training/`（教师训练+蒸馏）→ `inference/`（ONNX导出+INT8量化+CPU推理）→ `utils/`（指标+日志）
+- 模块结构：`config.py`（超参数）→ `data/`（加载+增强）→ `models/`（timm骨干封装+蒸馏）→ `training/`（教师训练+蒸馏）→ `inference/`（ONNX导出+CPU推理）→ `utils/`（指标+日志）
 - **Windows 特别说明**：
   - `num_workers` 自动设为 2（`config.py` 检测 `sys.platform`），避免 multiprocessing spawn 卡死
   - `pin_memory` 自动检测 CUDA 可用性
@@ -152,18 +152,24 @@ tensorboard --logdir results/tb_results/
 
 ### 教师模型优化组合
 
-训练分 2 阶段，共 15 epoch（P1: 9 + P2: 6），无 SAM。
+训练分 2 阶段，共 20 epoch（P1: 12 + P2: 8），无 SAM。Teacher LR warmup 2 轮；P2 为最后 40%，开启 sunny 过采样并将学习率减半。
 
 | 策略 | 参数 | 说明 |
 |---|---|---|
+| 分类头 | Dropout(0.2) → Linear | 直接连接骨干特征与 6 类输出 |
+| 分层学习率 | backbone=3e-5，head=3e-4 | 新初始化分类头使用 10× LR；P2 两者减半；norm/bias 不做 weight decay |
 | CrossEntropy | label smoothing=0 | 六类均衡；避免 Focal 放大冲突标签 |
 | MixUp | α=0.1 | 唯一软标签正则；消融实验最优 |
-| EMA | decay=0.9999 | 每轮仅验证 EMA，并按 EMA Raw Macro F1 选择 checkpoint |
+| EMA | decay=0.99993 | 半衰期约 1.8-2.1 epoch；每轮仅验证 EMA 并选优 |
 | BF16 AMP | autocast + clip_grad | RTX 5070 原生支持，无需 GradScaler |
 | DRW 延迟过采样 | P2 阶段 sunny 2× | LDAM (NeurIPS 2019)，先学特征再校准边界；cloudy 过采样已关闭（精度低） |
 | Per-Class Label Smoothing | 关闭 | 避免与 MixUp 重复软化边界 |
 | ConfusionPenaltyLoss | 关闭 | 消融无稳定收益，避免与 sunny 过采样重复校正 |
 | Logit Adjustment | 关闭 | 独立 evaluation 无收益 |
+
+当前架构为 ConvNeXt-Small@384 → MobileNetV4-Medium@256，KD 特征按 reduction `8/16/32` 对齐。旧 EfficientNet Teacher/Student checkpoint 与训练备份均不兼容，必须重新训练。
+
+学生训练共 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 8×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加权重 `0.1` 的多尺度特征 MSE。
 
 ### 已知经验
 

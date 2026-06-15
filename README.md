@@ -1,6 +1,6 @@
 # SkyEye — 天气图片分类
 
-基于 **EfficientNet-B4 → 知识蒸馏 → B0 → ONNX → INT8 量化** 的天气分类管线。
+基于 **ConvNeXt-Small@384 → 知识蒸馏 → MobileNetV4-Medium@256 → ONNX FP32** 的天气分类管线。
 
 ## 功能
 
@@ -19,13 +19,14 @@
 ## 技术方案
 
 ```text
-EfficientNet-B4 (Teacher)
-    ↓ Knowledge Distillation (软标签 + 特征对齐)
-EfficientNet-B0 (Student)
+ConvNeXt-Small 384 (Teacher)
+    ↓ DKD (TCKD + NCKD) + 多尺度特征对齐
+MobileNetV4-Conv-Medium 256 (Student)
     ↓ ONNX Export (FP32)
-    ↓ INT8 Dynamic Quantization
 CPU Inference (ONNX Runtime)
 ```
+
+Teacher/Student 统一使用 `AdaptiveAvgPool → Dropout(0.2) → Linear` 分类头。Teacher 共 20 轮（P1 12 + P2 8），LR warmup 2 轮，Phase 2 学习率减半并开启 sunny 过采样；蒸馏共 20 轮，LR warmup 2 轮，DKD（`T=4, α=1, β=8`）前 4 轮升权，并按 reduction `8/16/32` 对齐跨架构特征。
 
 训练本地 GPU 不限时，推理 CPU 总时限 70 分钟。
 
@@ -62,7 +63,7 @@ SkyEye/
 │   ├── train_teacher.py           # 教师训练 (CrossEntropy + MixUp + EMA + Sunny Oversampling)
 │   └── distill_student.py         # 知识蒸馏入口
 ├── inference/
-│   ├── export_onnx.py             # ONNX 导出 + INT8 量化 + CPU 测速
+│   ├── export_onnx.py             # ONNX 导出 + 可选量化 + CPU 测速
 │   └── infer.py                   # 单张/批量推理
 └── utils/
     ├── metrics.py                 # F1 / 混淆矩阵 / 分类报告
@@ -81,9 +82,9 @@ SkyEye/
 
 | 阶段                      | 内容                                        | 预估耗时   |
 | ------------------------- | ------------------------------------------- | ---------- |
-| 1. Train Teacher          | EfficientNet-B4, 15 epochs (P1 9 + P2 6)   | ~3h 40min  |
-| 2. Knowledge Distillation | B4 → B0, 15 epochs, T=4, α=0.7              | ~15 min    |
-| 3. ONNX Export + INT8     | FP32 → ONNX → INT8 动态量化                 | ~3 min     |
+| 1. Train Teacher          | ConvNeXt-Small@384, 20 epochs (P1 12 + P2 8) | 待实测      |
+| 2. Knowledge Distillation | ConvNeXt → MobileNetV4@256, 20 epochs         | 待实测      |
+| 3. ONNX Export            | FP32 ONNX；动态 INT8 默认关闭                | ~3 min     |
 | 4. CPU Inference          | ONNX Runtime CPUExecutionProvider           | <100ms/img |
 
 ### 训练监控（TensorBoard）
