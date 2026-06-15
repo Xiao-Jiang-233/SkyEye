@@ -5,7 +5,7 @@
 优化策略：
   ① CrossEntropy + MixUp α=0.1，避免重复软标签正则
   ② Phase 2 sunny 过采样 2×（data/dataset.py）
-  ③ EMA decay=0.9999；每轮仅验证 EMA 并据此选择 checkpoint
+  ③ EMA decay=0.99993；每轮仅验证 EMA 并据此选择 checkpoint
   ④ BF16 autocast + 梯度裁剪（无需 GradScaler，RTX 5070 原生支持）
 
 输出：results/teacher_best.pth
@@ -257,10 +257,10 @@ class EMA:
 
     Args:
         model: nn.Module
-        decay: float — 衰减率（当前默认 0.9999，半衰期约 1.3-1.5 epoch）
+        decay: float — 衰减率（当前默认 0.99993，半衰期约 1.8-2.1 epoch）
 
     Usage:
-        ema = EMA(model, decay=0.9999)
+        ema = EMA(model, decay=0.99993)
         # 每步训练后
         ema.update(model)
         # 验证前
@@ -269,7 +269,7 @@ class EMA:
         ema.restore(model)
     """
 
-    def __init__(self, model, decay=0.9999):
+    def __init__(self, model, decay=0.99993):
         self.decay = decay
         self.shadow = {}
         self._backup = {}
@@ -425,8 +425,12 @@ def _teacher_resume_config(cfg):
     """影响教师优化轨迹、恢复时必须一致的配置。"""
     keys = (
         "teacher_lr",
+        "teacher_head_lr",
         "teacher_weight_decay",
-        "warmup_epochs",
+        "teacher_img_size",
+        "teacher_batch_size",
+        "teacher_crop_pct",
+        "teacher_warmup_epochs",
         "mixup_alpha",
         "use_focal_loss",
         "focal_gamma",
@@ -444,6 +448,57 @@ def _teacher_resume_config(cfg):
 def _unwrap(model):
     """DataParallel 解包：返回底层模型（非 DP 时返回自身）"""
     return unwrap_model(model)
+
+
+def _create_teacher_optimizer(cfg, teacher, lr_scale=1.0):
+    """为预训练 backbone 与新分类头创建分层 AdamW 参数组。"""
+    base_model = _unwrap(teacher)
+    if hasattr(base_model, "_orig_mod"):
+        base_model = base_model._orig_mod
+
+    classifier_param_ids = {
+        id(parameter)
+        for parameter in base_model.classifier.parameters()
+    }
+    grouped_params = {
+        "backbone_decay": [],
+        "backbone_no_decay": [],
+        "head_decay": [],
+        "head_no_decay": [],
+    }
+
+    for name, parameter in teacher.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        scope = "head" if id(parameter) in classifier_param_ids else "backbone"
+        decay = "no_decay" if parameter.ndim <= 1 or name.endswith(".bias") else "decay"
+        grouped_params[f"{scope}_{decay}"].append(parameter)
+
+    backbone_lr = cfg["teacher_lr"] * lr_scale
+    head_lr = cfg.get("teacher_head_lr", cfg["teacher_lr"] * 10.0) * lr_scale
+    weight_decay = cfg["teacher_weight_decay"]
+    param_groups = []
+    for group_name, parameters in grouped_params.items():
+        if not parameters:
+            continue
+        is_head = group_name.startswith("head_")
+        param_groups.append({
+            "params": parameters,
+            "lr": head_lr if is_head else backbone_lr,
+            "weight_decay": 0.0 if group_name.endswith("no_decay") else weight_decay,
+            "group_name": group_name,
+        })
+
+    return optim.AdamW(param_groups)
+
+
+def _optimizer_scope_lrs(optimizer):
+    """返回日志使用的 backbone/head 当前学习率。"""
+    scope_lrs = {}
+    for group in optimizer.param_groups:
+        scope = "head" if group["group_name"].startswith("head_") else "backbone"
+        scope_lrs.setdefault(scope, group["lr"])
+    return scope_lrs
 
 
 def _save_training_backup(
@@ -564,11 +619,17 @@ def _create_model(cfg, device, checkpoint_path=None, pretrained=None):
 def _create_phase2_components(cfg, device, teacher):
     """创建 Phase 2 的数据、损失、优化器、调度器与 EMA。"""
     _, val_loader, class_counts, class_names = create_dataloaders(
-        cloudy_oversample=False
+        img_size=cfg["teacher_img_size"],
+        batch_size=cfg["teacher_batch_size"],
+        cloudy_oversample=False,
+        val_crop_pct=cfg["teacher_crop_pct"],
     )
     train_loader, _, _, _ = create_dataloaders(
+        img_size=cfg["teacher_img_size"],
+        batch_size=cfg["teacher_batch_size"],
         cloudy_oversample=False,
         sunny_oversample=True,
+        val_crop_pct=cfg["teacher_crop_pct"],
     )
 
     criterion = _create_classification_criterion(
@@ -579,17 +640,12 @@ def _create_phase2_components(cfg, device, teacher):
         include_confusion_penalty=True,
     )
 
-    phase2_lr = cfg["teacher_lr"] * 0.5
-    optimizer = optim.AdamW(
-        teacher.parameters(),
-        lr=phase2_lr,
-        weight_decay=cfg["teacher_weight_decay"],
-    )
+    optimizer = _create_teacher_optimizer(cfg, teacher, lr_scale=0.5)
     scheduler = CosineAnnealingLR(
         optimizer,
         T_max=cfg["teacher_phase2_epochs"],
     )
-    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.9999))
+    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.99993))
     return (
         train_loader,
         val_loader,
@@ -638,8 +694,8 @@ def train_teacher(resume_path=None):
     """
     训练教师模型全流程：
 
-    Phase 1 (0-8):  标准采样 + CrossEntropy + MixUp + warmup
-    Phase 2 (9-14): sunny 过采样 + CrossEntropy + MixUp + 低 LR
+    Phase 1 (0-11):  标准采样 + CrossEntropy + MixUp + warmup
+    Phase 2 (12-19): sunny 过采样 + CrossEntropy + MixUp + 低 LR
     """
     cfg = CONFIG
     device = torch.device(cfg["device"])
@@ -647,6 +703,11 @@ def train_teacher(resume_path=None):
     p1_epochs = cfg["teacher_phase1_epochs"]
     p2_epochs = cfg["teacher_phase2_epochs"]
     total = p1_epochs + p2_epochs
+    if cfg["teacher_epochs"] != total:
+        raise ValueError(
+            "teacher_epochs 必须等于 teacher_phase1_epochs + "
+            "teacher_phase2_epochs"
+        )
     mixup_alpha = cfg.get("mixup_alpha", 0.1)
     best_f1 = 0.0
     best_model_state = None
@@ -690,7 +751,12 @@ def train_teacher(resume_path=None):
     scaler = torch.amp.GradScaler('cuda') if use_grad_scaler else None
 
     # ---- Phase 1: 数据 + 模型 + 损失 + 优化器 ----
-    train_loader, val_loader, class_counts, class_names = create_dataloaders(cloudy_oversample=False)
+    train_loader, val_loader, class_counts, class_names = create_dataloaders(
+        img_size=cfg["teacher_img_size"],
+        batch_size=cfg["teacher_batch_size"],
+        cloudy_oversample=False,
+        val_crop_pct=cfg["teacher_crop_pct"],
+    )
     teacher = _create_model(
         cfg,
         device,
@@ -705,14 +771,30 @@ def train_teacher(resume_path=None):
         include_confusion_penalty=False,
     )
 
-    optimizer = optim.AdamW(teacher.parameters(), lr=cfg["teacher_lr"],
-                            weight_decay=cfg["teacher_weight_decay"])
-    warmup_ep = cfg.get("warmup_epochs", 2)
-    warmup = LinearLR(optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_ep)
-    cosine = CosineAnnealingLR(optimizer, T_max=p1_epochs - warmup_ep)
-    scheduler = SequentialLR(optimizer, schedulers=[warmup, cosine], milestones=[warmup_ep])
+    optimizer = _create_teacher_optimizer(cfg, teacher)
+    warmup_ep = cfg.get("teacher_warmup_epochs", 2)
+    if not 0 <= warmup_ep < p1_epochs:
+        raise ValueError("teacher_warmup_epochs 必须在 [0, P1 epochs) 内")
+    if warmup_ep > 0:
+        warmup = LinearLR(
+            optimizer,
+            start_factor=0.1,
+            end_factor=1.0,
+            total_iters=warmup_ep,
+        )
+        cosine = CosineAnnealingLR(
+            optimizer,
+            T_max=p1_epochs - warmup_ep,
+        )
+        scheduler = SequentialLR(
+            optimizer,
+            schedulers=[warmup, cosine],
+            milestones=[warmup_ep],
+        )
+    else:
+        scheduler = CosineAnnealingLR(optimizer, T_max=p1_epochs)
 
-    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.9999))
+    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.99993))
 
     if backup is not None:
         current_phase = backup["phase"]
@@ -774,12 +856,17 @@ def train_teacher(resume_path=None):
     print(f"Classes: {class_names}")
     print(f"Class distribution: {dict(zip(class_names, class_counts.astype(int)))}")
     print(f"Train: {len(train_loader.dataset)}, Val: {len(val_loader.dataset)}")
-    print(f"P1 LR: {cfg['teacher_lr']}, P2 LR: {cfg['teacher_lr'] * 0.5}, "
-          f"MixUp α: {mixup_alpha}, AMP: {amp_name}{scaler_note}, Warmup: {warmup_ep} ep\n")
+    print(
+        f"P1 LR: backbone={cfg['teacher_lr']}, head={cfg['teacher_head_lr']}; "
+        f"P2 LR: backbone={cfg['teacher_lr'] * 0.5}, "
+        f"head={cfg['teacher_head_lr'] * 0.5}; "
+        f"MixUp α: {mixup_alpha}, AMP: {amp_name}{scaler_note}, "
+        f"Warmup: {warmup_ep} ep\n"
+    )
 
     # ---- 训练循环 ----
     for epoch in range(start_epoch, total):
-        # Phase 切换：epoch 9 开始进入 Phase 2
+        # Phase 切换：训练后 40% 进入 Phase 2。
         if epoch == p1_epochs and current_phase == "P1":
             print(f"\nPhase 1 done. Best EMA Raw F1: {best_f1:.4f}")
             print(f"\n{'='*60}")
@@ -803,7 +890,10 @@ def train_teacher(resume_path=None):
             current_phase = "P2"
 
             print(f"Train: {len(train_loader.dataset)}, Val: {len(val_loader.dataset)}")
-            print(f"LR: {cfg['teacher_lr'] * 0.5}\n")
+            print(
+                f"LR: backbone={cfg['teacher_lr'] * 0.5}, "
+                f"head={cfg['teacher_head_lr'] * 0.5}\n"
+            )
 
         is_p2 = current_phase == "P2"
         mode_tag = "P2" if is_p2 else "P1"
@@ -818,7 +908,9 @@ def train_teacher(resume_path=None):
         grad_norm_sum = 0.0
         grad_norm_max = 0.0
         grad_norm_steps = 0
-        epoch_lr = optimizer.param_groups[0]["lr"]
+        epoch_lrs = _optimizer_scope_lrs(optimizer)
+        backbone_lr = epoch_lrs["backbone"]
+        head_lr = epoch_lrs["head"]
 
         pbar = tqdm(train_loader, desc=f"{mode_tag} Epoch {epoch_label}/{total-1}")
         for images, labels in pbar:
@@ -921,7 +1013,7 @@ def train_teacher(resume_path=None):
             f"Epoch {epoch_label}: "
             f"Train Objective={avg_loss:.4f} | "
             f"MixUp Weighted F1={train_mixup_f1:.4f} | "
-            f"LR={epoch_lr:.3e} | "
+            f"LR={backbone_lr:.3e}/{head_lr:.3e} (backbone/head) | "
             f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
         )
         print(
@@ -941,7 +1033,9 @@ def train_teacher(resume_path=None):
         logger.log_metrics("train", {
             "Objective_Loss": avg_loss,
             "MixUp_Weighted_F1": train_mixup_f1,
-            "Learning_Rate": epoch_lr,
+            "Learning_Rate": backbone_lr,
+            "Backbone_Learning_Rate": backbone_lr,
+            "Head_Learning_Rate": head_lr,
             "Grad_Norm_Mean": avg_grad_norm,
             "Grad_Norm_Max": grad_norm_max,
         }, epoch_label)

@@ -825,8 +825,14 @@ def prepare_data():
         _cleanup_resolved_sources(entries)
 
 
-def create_dataloaders(data_root=None, img_size=None, batch_size=None, num_workers=None,
-                       cloudy_oversample=False, sunny_oversample=False):
+def create_dataloaders(
+        data_root=None,
+        img_size=None,
+        batch_size=None,
+        num_workers=None,
+        cloudy_oversample=False,
+        sunny_oversample=False,
+        val_crop_pct=1.0):
     """
     创建训练和验证 DataLoader
 
@@ -842,8 +848,8 @@ def create_dataloaders(data_root=None, img_size=None, batch_size=None, num_worke
     """
     cfg = CONFIG
     root = data_root if data_root is not None else prepare_data()
-    size = img_size if img_size is not None else cfg["img_size"]
-    bs = batch_size if batch_size is not None else cfg["batch_size"]
+    size = img_size if img_size is not None else cfg["student_img_size"]
+    bs = batch_size if batch_size is not None else cfg["kd_batch_size"]
     nw = num_workers if num_workers is not None else cfg["num_workers"]
 
     # 全量加载以获取类别分布
@@ -897,7 +903,10 @@ def create_dataloaders(data_root=None, img_size=None, batch_size=None, num_worke
         train_idx,
     )
     val_ds = torch.utils.data.Subset(
-        ImageFolder(root, transform=get_val_transforms(size)),
+        ImageFolder(
+            root,
+            transform=get_val_transforms(size, crop_pct=val_crop_pct),
+        ),
         val_idx,
     )
 

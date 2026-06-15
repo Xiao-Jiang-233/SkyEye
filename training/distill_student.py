@@ -67,7 +67,11 @@ def run_distillation(resume_path=None):
     print("Student model created.")
 
     # 3) 数据加载
-    train_loader, val_loader, _, class_names = create_dataloaders()
+    train_loader, val_loader, _, class_names = create_dataloaders(
+        img_size=cfg["teacher_img_size"],
+        batch_size=cfg["kd_batch_size"],
+        val_crop_pct=cfg["student_crop_pct"],
+    )
 
     # 4) 蒸馏训练
     trainer = DistillationTrainer(teacher, student, device, cfg, class_names=class_names)

@@ -1,9 +1,10 @@
 # ============ data/augmentations.py ============
 """train/val 数据增强策略"""
 import torchvision.transforms as transforms
+from torchvision.transforms import InterpolationMode
 
 
-def get_train_transforms(img_size=380):
+def get_train_transforms(img_size=384):
     """
     训练集增强：保守几何裁剪 + 水平翻转 + 轻量 RandAugment + 归一化
 
@@ -18,7 +19,11 @@ def get_train_transforms(img_size=380):
         transforms.Compose
     """
     return transforms.Compose([
-        transforms.RandomResizedCrop(img_size, scale=(0.85, 1.0)),
+        transforms.RandomResizedCrop(
+            img_size,
+            scale=(0.85, 1.0),
+            interpolation=InterpolationMode.BICUBIC,
+        ),
         transforms.RandomHorizontalFlip(p=0.5),
         transforms.RandAugment(num_ops=2, magnitude=9),
         transforms.ToTensor(),
@@ -29,7 +34,7 @@ def get_train_transforms(img_size=380):
     ])
 
 
-def get_val_transforms(img_size=380):
+def get_val_transforms(img_size=384, crop_pct=1.0):
     """
     验证集增强：Resize + CenterCrop + 归一化
 
@@ -40,7 +45,10 @@ def get_val_transforms(img_size=380):
         transforms.Compose
     """
     return transforms.Compose([
-        transforms.Resize(int(img_size * 1.14)),
+        transforms.Resize(
+            int(round(img_size / crop_pct)),
+            interpolation=InterpolationMode.BICUBIC,
+        ),
         transforms.CenterCrop(img_size),
         transforms.ToTensor(),
         transforms.Normalize(
