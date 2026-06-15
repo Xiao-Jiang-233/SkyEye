@@ -12,8 +12,15 @@ TRAINING_BACKUP_VERSION = 2
 
 
 def unwrap_model(model):
-    """DataParallel 模型返回底层 module，普通模型原样返回。"""
-    return model.module if isinstance(model, nn.DataParallel) else model
+    """解开 DataParallel/torch.compile 包装，返回底层模型。"""
+    while True:
+        if isinstance(model, nn.DataParallel):
+            model = model.module
+            continue
+        if hasattr(model, "_orig_mod"):
+            model = model._orig_mod
+            continue
+        return model
 
 
 def seed_everything(seed):

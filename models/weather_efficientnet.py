@@ -1,5 +1,5 @@
 # ============ models/weather_efficientnet.py ============
-"""EfficientNet 天气分类模型，支持中间层特征提取用于知识蒸馏"""
+"""基于 timm 的天气分类模型，支持中间层特征提取用于知识蒸馏。"""
 import timm
 import torch.nn as nn
 import torch.nn.functional as F
@@ -7,50 +7,80 @@ import torch.nn.functional as F
 
 class WeatherEfficientNet(nn.Module):
     """
-    EfficientNet 天气分类器
+    通用 timm 天气分类器
 
-    使用 timm 库加载预训练 EfficientNet，去除原始分类头，
+    使用 timm 加载预训练骨干，去除原始分类头，
     替换为自定义分类器。通过 forward hook 捕获中间层特征，
     用于知识蒸馏中的特征对齐。
 
     Args:
-        model_name: str — timm 模型名 (e.g. "efficientnet_b0", "efficientnet_b4")
+        model_name: str — timm 模型名
         num_classes: int — 分类类别数
         pretrained: bool — 是否加载 ImageNet 预训练权重
     """
 
     def __init__(self, model_name="efficientnet_b0", num_classes=6, pretrained=True):
         super().__init__()
-        # 加载 timm EfficientNet，去掉分类头，保留空间特征
+        self.model_name = model_name
+        # 去掉 timm 原始分类头和全局池化，保留空间特征图。
         self.backbone = timm.create_model(
             model_name,
             pretrained=pretrained,
-            num_classes=0,       # 去掉分类头
-            global_pool='',      # 保留空间特征图，不做全局池化
+            num_classes=0,
+            global_pool='',
             features_only=False,
         )
 
-        # 获取 backbone 输出通道数 (B0=1280, B4=1792)
         self.num_features = self.backbone.num_features
 
         # 自定义分类头
         self.classifier = nn.Sequential(
-            nn.Dropout(0.3),
-            nn.Linear(self.num_features, 512),
-            nn.SiLU(),
             nn.Dropout(0.2),
-            nn.Linear(512, num_classes),
+            nn.Linear(self.num_features, num_classes),
         )
 
         # 中间层特征存储
         self.intermediate_features = {}
         self._capture_features = False
+        self._stage_info = self._resolve_stage_info()
 
-        # 注册 hook 捕获各 stage 输出
         self._register_hooks()
 
+    def _resolve_stage_info(self):
+        """从 timm feature_info 解析各输出缩放层，按 reduction 去重。"""
+        feature_info = getattr(self.backbone, "feature_info", None)
+        if feature_info is None:
+            raise ValueError(
+                f"{self.model_name} 不提供 feature_info，无法用于特征蒸馏"
+            )
+        if hasattr(feature_info, "get_dicts"):
+            entries = feature_info.get_dicts()
+        elif hasattr(feature_info, "info"):
+            entries = feature_info.info
+        else:
+            entries = list(feature_info)
+
+        by_reduction = {}
+        for entry in entries:
+            module_name = entry.get("module")
+            channels = entry.get("num_chs")
+            reduction = entry.get("reduction")
+            if module_name is None or channels is None or reduction is None:
+                continue
+            by_reduction[int(reduction)] = {
+                "key": f"reduction_{int(reduction)}",
+                "module": module_name,
+                "channels": int(channels),
+                "reduction": int(reduction),
+            }
+        if not by_reduction:
+            raise ValueError(
+                f"{self.model_name} 的 feature_info 缺少 module/num_chs/reduction"
+            )
+        return [by_reduction[key] for key in sorted(by_reduction)]
+
     def _register_hooks(self):
-        """注册 forward hook 收集中间层特征"""
+        """按 feature_info 注册通用 forward hook。"""
 
         def hook_fn(name):
             def fn(_, __, output):
@@ -58,8 +88,9 @@ class WeatherEfficientNet(nn.Module):
                     self.intermediate_features[name] = output
             return fn
 
-        for i, block in enumerate(self.backbone.blocks):
-            block.register_forward_hook(hook_fn(f"stage_{i}"))
+        for stage in self._stage_info:
+            module = self.backbone.get_submodule(stage["module"])
+            module.register_forward_hook(hook_fn(stage["key"]))
 
     def forward(self, x, return_features=False):
         """
@@ -96,52 +127,9 @@ class WeatherEfficientNet(nn.Module):
         return logits
 
     def get_stage_channels(self):
-        """
-        返回各 stage 的输出通道数，用于特征蒸馏时的投影层配置
+        """返回按空间缩放倍率排序的 stage 通道数。"""
+        return [stage["channels"] for stage in self._stage_info]
 
-        优先使用 timm 内置的 feature_info（兼容各版本 timm），
-        回退到手动遍历 blocks 的 conv_pwl/conv_pw。
-
-        Returns:
-            list[int]: 各 stage 的输出通道数（去重后）
-        """
-        # 优先使用 timm 内置元数据（timm 1.0.27+ features_only=False 时为 list）
-        if hasattr(self.backbone, 'feature_info') and self.backbone.feature_info:
-            info = self.backbone.feature_info
-            if hasattr(info, 'channels'):
-                return info.channels()
-            if isinstance(info, list) and 'num_chs' in info[0]:
-                channels = []
-                for entry in info:
-                    if entry['num_chs'] not in channels:
-                        channels.append(entry['num_chs'])
-                return channels
-
-        # 回退：手动遍历 blocks（兼容旧版 timm）
-        channels = []
-        prev_channels = None
-
-        for block in self.backbone.blocks:
-            ch = None
-            # timm 1.0.27 中 blocks 可能是 Sequential 容器，需进入内部找 DepthwiseSeparableConv
-            if isinstance(block, nn.Sequential):
-                for inner in block:
-                    if hasattr(inner, 'conv_pwl'):
-                        ch = inner.conv_pwl.out_channels
-                    elif hasattr(inner, 'conv_pw'):
-                        ch = inner.conv_pw.out_channels
-                    if ch is not None:
-                        break
-            else:
-                if hasattr(block, 'conv_pwl'):
-                    ch = block.conv_pwl.out_channels
-                elif hasattr(block, 'conv_pw'):
-                    ch = block.conv_pw.out_channels
-
-            if ch is None:
-                continue
-            if ch != prev_channels:
-                channels.append(ch)
-                prev_channels = ch
-
-        return channels
+    def get_stage_info(self):
+        """返回特征蒸馏使用的 stage 元数据副本。"""
+        return [dict(stage) for stage in self._stage_info]

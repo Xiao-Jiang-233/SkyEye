@@ -3,7 +3,7 @@
 知识蒸馏训练器
 
 支持两种蒸馏模式：
-1. 软标签蒸馏：KL(soft_student, soft_teacher) × T²
+1. DKD：解耦目标类 TCKD 与非目标类 NCKD
 2. 中间层特征蒸馏：MSE(proj(feat_S), feat_T)
 """
 import torch
@@ -33,6 +33,80 @@ from utils.logit_bias import build_logit_bias
 from utils.metrics import confusion_rate, metrics_from_confusion
 
 
+def _target_class_mask(logits, labels):
+    return torch.zeros_like(logits, dtype=torch.bool).scatter_(
+        1,
+        labels.unsqueeze(1),
+        True,
+    )
+
+
+def _collapse_target_probabilities(probabilities, target_mask):
+    target_probability = (probabilities * target_mask).sum(
+        dim=1,
+        keepdim=True,
+    )
+    other_probability = (
+        probabilities * ~target_mask
+    ).sum(dim=1, keepdim=True)
+    return torch.cat(
+        [target_probability, other_probability],
+        dim=1,
+    )
+
+
+def decoupled_kd_loss(
+        student_logits,
+        teacher_logits,
+        labels,
+        temperature=4.0,
+        alpha=1.0,
+        beta=8.0):
+    """计算 DKD：目标类蒸馏 TCKD + 非目标类蒸馏 NCKD。"""
+    if temperature <= 0:
+        raise ValueError("DKD temperature 必须大于 0")
+
+    student_logits = student_logits.float()
+    teacher_logits = teacher_logits.detach().float()
+    target_mask = _target_class_mask(student_logits, labels)
+    scale = temperature * temperature
+
+    student_probabilities = F.softmax(
+        student_logits / temperature,
+        dim=1,
+    )
+    teacher_probabilities = F.softmax(
+        teacher_logits / temperature,
+        dim=1,
+    )
+    student_binary = _collapse_target_probabilities(
+        student_probabilities,
+        target_mask,
+    )
+    teacher_binary = _collapse_target_probabilities(
+        teacher_probabilities,
+        target_mask,
+    )
+    tckd_loss = F.kl_div(
+        student_binary.clamp_min(1e-12).log(),
+        teacher_binary,
+        reduction="batchmean",
+    ) * scale
+
+    masked_student_logits = (
+        student_logits / temperature
+    ).masked_fill(target_mask, -1e9)
+    masked_teacher_logits = (
+        teacher_logits / temperature
+    ).masked_fill(target_mask, -1e9)
+    nckd_loss = F.kl_div(
+        F.log_softmax(masked_student_logits, dim=1),
+        F.softmax(masked_teacher_logits, dim=1),
+        reduction="batchmean",
+    ) * scale
+    return alpha * tckd_loss + beta * nckd_loss
+
+
 class FeatureProjector(nn.Module):
     """
     1×1 卷积投影层：将 Student 的特征通道数映射到 Teacher 的通道数
@@ -43,12 +117,7 @@ class FeatureProjector(nn.Module):
         super().__init__()
         self.proj = nn.Conv2d(student_channels, teacher_channels, kernel_size=1)
 
-    def forward(self, student_feat, teacher_shape):
-        # 空间对齐
-        if student_feat.shape[2:] != teacher_shape[2:]:
-            student_feat = F.adaptive_avg_pool2d(
-                student_feat, output_size=teacher_shape[2:]
-            )
+    def forward(self, student_feat):
         return self.proj(student_feat)
 
 
@@ -56,7 +125,8 @@ class DistillationTrainer:
     """
     知识蒸馏训练器
 
-    组合损失 = α × KL(soft_S, soft_T) × T² + (1-α) × CE(S, labels) + β × MSE(feat_S, feat_T)
+    组合损失 = CE + warmup × (α × TCKD + β × NCKD)
+             + feature_weight × MSE(feat_S, feat_T)
 
     Args:
         teacher: nn.Module — 教师模型（已训练，将被冻结）
@@ -84,41 +154,74 @@ class DistillationTrainer:
         for p in self.teacher.parameters():
             p.requires_grad = False
 
-        # 获取中间层通道信息（兼容 DataParallel 包装）
-        teacher_model = teacher.module if isinstance(teacher, nn.DataParallel) else teacher
-        student_model = student.module if isinstance(student, nn.DataParallel) else student
-        self.teacher_channels = teacher_model.get_stage_channels()
-        self.student_channels = student_model.get_stage_channels()
-        self.kd_indices = self._get_kd_indices()
+        teacher_model = unwrap_model(teacher)
+        student_model = unwrap_model(student)
+        if hasattr(student_model, "_orig_mod"):
+            student_model = student_model._orig_mod
+        self.teacher_stage_info = {
+            stage["reduction"]: stage
+            for stage in teacher_model.get_stage_info()
+        }
+        self.student_stage_info = {
+            stage["reduction"]: stage
+            for stage in student_model.get_stage_info()
+        }
+        requested_reductions = self.cfg.get(
+            "kd_feature_reductions",
+            [8, 16, 32],
+        )
+        self.kd_reductions = [
+            reduction
+            for reduction in requested_reductions
+            if reduction in self.teacher_stage_info
+            and reduction in self.student_stage_info
+        ]
+        if not self.kd_reductions:
+            raise RuntimeError(
+                "Teacher/Student 没有可对齐的 KD 特征缩放层"
+            )
 
-        # 选择关键 stage 用于特征蒸馏（取最后 N 个 stage）
-        n_stages = min(len(self.teacher_channels), len(self.student_channels))
         self.proj_layers = nn.ModuleList([
             FeatureProjector(
-                self.student_channels[-(n_stages - i)],
-                self.teacher_channels[-(n_stages - i)],
+                self.student_stage_info[reduction]["channels"],
+                self.teacher_stage_info[reduction]["channels"],
             ).to(device)
-            for i in range(n_stages)
+            for reduction in self.kd_reductions
         ])
         self._optimizer_parameters = (
             list(self.student.parameters())
             + list(self.proj_layers.parameters())
         )
 
-        print(f"Feature KD stages: {n_stages}")
-        print(f"KD block indices: {self.kd_indices}")
-        print(f"Teacher channels: {self.teacher_channels}")
-        print(f"Student channels: {self.student_channels}")
+        print(f"Feature KD reductions: {self.kd_reductions}")
+        print(
+            "Teacher channels: "
+            f"{[self.teacher_stage_info[r]['channels'] for r in self.kd_reductions]}"
+        )
+        print(
+            "Student channels: "
+            f"{[self.student_stage_info[r]['channels'] for r in self.kd_reductions]}"
+        )
 
     def _resume_config(self):
         """影响蒸馏优化轨迹、恢复时必须一致的配置。"""
         keys = (
-            "kd_temperature",
-            "kd_alpha",
+            "dkd_temperature",
+            "dkd_alpha",
+            "dkd_beta",
+            "dkd_weight",
+            "dkd_ce_weight",
+            "dkd_warmup_epochs",
             "kd_feature_weight",
+            "kd_feature_reductions",
             "kd_lr",
             "kd_epochs",
-            "warmup_epochs",
+            "teacher_model",
+            "student_model",
+            "teacher_img_size",
+            "student_img_size",
+            "kd_batch_size",
+            "kd_lr_warmup_epochs",
             "label_smoothing",
             "fp16",
             "amp_dtype",
@@ -126,41 +229,47 @@ class DistillationTrainer:
         )
         return {key: self.cfg.get(key) for key in keys}
 
-    def _get_kd_indices(self):
-        """从 timm feature_info 解析 KD 使用的 block 索引，用于对齐 hook 特征。
+    def _student_images(self, teacher_images):
+        """从同一增强视野生成 Student 分辨率输入。"""
+        target_size = self.cfg["student_img_size"]
+        if teacher_images.shape[-2:] == (target_size, target_size):
+            return teacher_images
+        return F.interpolate(
+            teacher_images,
+            size=(target_size, target_size),
+            mode="bicubic",
+            align_corners=False,
+            antialias=True,
+        )
 
-        timm feature_info 中 module 字段格式为 'blocks.N'，从中提取 N 作为索引。
-        B4 features_only=False 时 entries 无 'index' 字段，需从 module 字符串解析。
+    def _aligned_features(self, teacher_feats, student_feats):
+        teacher_list = []
+        student_list = []
+        for reduction in self.kd_reductions:
+            teacher_key = self.teacher_stage_info[reduction]["key"]
+            student_key = self.student_stage_info[reduction]["key"]
+            teacher_list.append(teacher_feats[teacher_key])
+            student_list.append(student_feats[student_key])
+        return teacher_list, student_list
+
+    def _dkd_scale(self, epoch):
+        """短训练周期内线性启用 DKD，epoch 从 1 开始。"""
+        warmup_epochs = self.cfg.get("dkd_warmup_epochs", 4)
+        if warmup_epochs <= 0:
+            return 1.0
+        return min(max(epoch, 0) / warmup_epochs, 1.0)
+
+    def distillation_loss(
+            self,
+            student_logits,
+            teacher_logits,
+            labels,
+            dkd_scale=1.0):
         """
-        info = getattr(self.teacher.backbone, 'feature_info', None)
-        if info is None:
-            return list(range(len(self.teacher_channels)))
-        if hasattr(info, 'info'):
-            info = info.info
+        计算 CE + DKD logits 蒸馏损失。
 
-        indices = []
-        for i, entry in enumerate(info):
-            # 优先使用显式 index 字段
-            if 'index' in entry:
-                indices.append(entry['index'])
-            elif 'module' in entry:
-                # 从 'blocks.N' 解析 N
-                parts = entry['module'].split('.')
-                try:
-                    indices.append(int(parts[-1]))
-                except (ValueError, IndexError):
-                    indices.append(i)
-            else:
-                indices.append(i)
-
-        n = min(len(self.teacher_channels), len(self.student_channels))
-        return indices[-n:]
-
-    def distillation_loss(self, student_logits, teacher_logits, labels):
-        """
-        计算蒸馏损失
-
-        KL 散度软标签损失 + 交叉熵硬标签损失
+        DKD 将目标类知识和非目标类关系知识解耦，避免标准 KL 中二者
+        相互抑制。训练初期通过 dkd_scale 线性启用。
 
         Args:
             student_logits: Tensor (B, C)
@@ -170,23 +279,22 @@ class DistillationTrainer:
         Returns:
             Tensor: 蒸馏损失标量
         """
-        T = self.cfg["kd_temperature"]
-        alpha = self.cfg["kd_alpha"]
-
-        # KL 散度软标签损失（T² 缩放保证梯度量级与 CE 一致）
-        soft_loss = F.kl_div(
-            F.log_softmax(student_logits / T, dim=1),
-            F.softmax(teacher_logits / T, dim=1),
-            reduction='batchmean',
-        ) * (T * T)
-
-        # 交叉熵硬标签损失
         hard_loss = F.cross_entropy(
             student_logits, labels,
             label_smoothing=self.cfg["label_smoothing"],
         )
-
-        return alpha * soft_loss + (1 - alpha) * hard_loss
+        dkd_loss = decoupled_kd_loss(
+            student_logits,
+            teacher_logits,
+            labels,
+            temperature=self.cfg["dkd_temperature"],
+            alpha=self.cfg["dkd_alpha"],
+            beta=self.cfg["dkd_beta"],
+        )
+        return (
+            self.cfg.get("dkd_ce_weight", 1.0) * hard_loss
+            + dkd_scale * self.cfg.get("dkd_weight", 1.0) * dkd_loss
+        )
 
     def feature_loss(self, student_feats, teacher_feats):
         """
@@ -204,11 +312,19 @@ class DistillationTrainer:
 
         feat_loss = 0.0
         for s_feat, t_feat, proj in zip(student_feats, teacher_feats, self.proj_layers):
-            projected = proj(s_feat, t_feat.shape)
-            feat_loss += F.mse_loss(projected, t_feat.detach())
+            projected = proj(s_feat)
+            teacher_target = t_feat.detach()
+            if teacher_target.shape[2:] != projected.shape[2:]:
+                teacher_target = F.interpolate(
+                    teacher_target,
+                    size=projected.shape[2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
+            feat_loss += F.mse_loss(projected, teacher_target)
         return feat_loss / len(self.proj_layers)
 
-    def train_step(self, images, labels, optimizer):
+    def train_step(self, images, labels, optimizer, epoch=1):
         """
         单步蒸馏训练（自适应 AMP：bfloat16 或 float16 + GradScaler）
 
@@ -216,13 +332,24 @@ class DistillationTrainer:
             tuple: (total_loss, kd_loss, feat_loss, preds, grad_norm)
         """
         images, labels = images.to(self.device), labels.to(self.device)
+        student_images = self._student_images(images)
         # channels_last (NHWC): 减少 tensor core 访存，+10-20% 吞吐
         if self.cfg.get("use_channels_last") and self.device.type == "cuda":
             images = images.to(memory_format=torch.channels_last)
+            student_images = student_images.to(
+                memory_format=torch.channels_last
+            )
 
         # 获取 Teacher 输出（无梯度）
-        with torch.no_grad():
-            teacher_logits, teacher_feats = self.teacher(images, return_features=True)
+        with torch.no_grad(), autocast(
+            self.device.type,
+            dtype=self.amp_dtype,
+            enabled=self.use_amp,
+        ):
+            teacher_logits, teacher_feats = self.teacher(
+                images,
+                return_features=True,
+            )
 
         # 获取 Student 输出
         with autocast(
@@ -230,16 +357,22 @@ class DistillationTrainer:
             dtype=self.amp_dtype,
             enabled=self.use_amp,
         ):
-            student_logits, student_feats = self.student(images, return_features=True)
-
-            # 按 feature_info 索引选取特征（跳过通道重复的 block）
-            all_teacher = list(teacher_feats.values())
-            all_student = list(student_feats.values())
-            teacher_feat_list = [all_teacher[i] for i in self.kd_indices]
-            student_feat_list = [all_student[i] for i in self.kd_indices]
+            student_logits, student_feats = self.student(
+                student_images,
+                return_features=True,
+            )
+            teacher_feat_list, student_feat_list = self._aligned_features(
+                teacher_feats,
+                student_feats,
+            )
 
             # 组合损失
-            kd_loss = self.distillation_loss(student_logits, teacher_logits, labels)
+            kd_loss = self.distillation_loss(
+                student_logits,
+                teacher_logits,
+                labels,
+                dkd_scale=self._dkd_scale(epoch),
+            )
             feat_loss = self.feature_loss(student_feat_list, teacher_feat_list)
             total_loss = kd_loss + self.cfg["kd_feature_weight"] * feat_loss
 
@@ -297,7 +430,11 @@ class DistillationTrainer:
         )
 
         # 调度器：Linear warmup → CosineAnnealing
-        warmup_epochs = self.cfg.get("warmup_epochs", 2)
+        warmup_epochs = self.cfg.get("kd_lr_warmup_epochs", 2)
+        if not 0 <= warmup_epochs < self.cfg["kd_epochs"]:
+            raise ValueError(
+                "kd_lr_warmup_epochs 必须在 [0, kd_epochs) 内"
+            )
         if warmup_epochs > 0:
             warmup = LinearLR(optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs)
             cosine = CosineAnnealingLR(optimizer, T_max=self.cfg["kd_epochs"] - warmup_epochs)
@@ -385,6 +522,7 @@ class DistillationTrainer:
 
         for epoch in range(start_epoch, self.cfg["kd_epochs"]):
             global_epoch = epoch + 1
+            dkd_scale = self._dkd_scale(global_epoch)
 
             # --- Train ---
             self.student.train()
@@ -408,6 +546,7 @@ class DistillationTrainer:
                     images,
                     labels,
                     optimizer,
+                    epoch=global_epoch,
                 )
                 batch_size = labels.size(0)
                 train_total_sum += total * batch_size
@@ -472,14 +611,16 @@ class DistillationTrainer:
             print(
                 f"KD Epoch {global_epoch}: "
                 f"Train Objective={train_total:.4f} | "
-                f"KD={train_kd:.4f} | Feature={train_feature:.4f} | "
+                f"DKD+CE={train_kd:.4f} | "
+                f"DKD Scale={dkd_scale:.2f} | "
+                f"Feature={train_feature:.4f} | "
                 f"Augmented F1={train_metrics['f1_macro']:.4f} | "
                 f"LR={epoch_lr:.3e} | "
                 f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
             )
             print(
                 f"  Val Raw: Objective={raw_metrics['objective_loss']:.4f} | "
-                f"KD={raw_metrics['kd_loss']:.4f} | "
+                f"DKD+CE={raw_metrics['kd_loss']:.4f} | "
                 f"Feature={raw_metrics['feature_loss']:.4f} | "
                 f"F1={raw_metrics['f1_macro']:.4f} | "
                 f"Acc={raw_metrics['accuracy']:.2f}% | "
@@ -497,7 +638,8 @@ class DistillationTrainer:
 
             logger.log_metrics("train", {
                 "Objective_Loss": train_total,
-                "KD_Loss": train_kd,
+                "DKD_CE_Loss": train_kd,
+                "DKD_Scale": dkd_scale,
                 "Feature_Loss": train_feature,
                 "Augmented_F1_Macro": train_metrics["f1_macro"],
                 "Learning_Rate": epoch_lr,
@@ -507,7 +649,7 @@ class DistillationTrainer:
 
             raw_log_metrics = {
                 "Objective_Loss": raw_metrics["objective_loss"],
-                "KD_Loss": raw_metrics["kd_loss"],
+                "DKD_CE_Loss": raw_metrics["kd_loss"],
                 "Feature_Loss": raw_metrics["feature_loss"],
                 "F1_Macro": raw_metrics["f1_macro"],
                 "Acc": raw_metrics["accuracy"],
@@ -631,34 +773,31 @@ class DistillationTrainer:
 
         for images, labels in loader:
             images = images.to(self.device)
+            student_images = self._student_images(images)
             # channels_last (NHWC): 与训练时保持一致的 tensor core 路径
             if self.cfg.get("use_channels_last") and self.device.type == "cuda":
                 images = images.to(memory_format=torch.channels_last)
+                student_images = student_images.to(
+                    memory_format=torch.channels_last
+                )
             labels_device = labels.to(self.device)
-            teacher_logits, teacher_feats = self.teacher(
-                images,
-                return_features=True,
-            )
-
             with autocast(
                 self.device.type,
                 dtype=self.amp_dtype,
                 enabled=self.use_amp,
             ):
-                student_logits, student_feats = self.student(
+                teacher_logits, teacher_feats = self.teacher(
                     images,
                     return_features=True,
                 )
-                all_teacher = list(teacher_feats.values())
-                all_student = list(student_feats.values())
-                teacher_feat_list = [
-                    all_teacher[i]
-                    for i in self.kd_indices
-                ]
-                student_feat_list = [
-                    all_student[i]
-                    for i in self.kd_indices
-                ]
+                student_logits, student_feats = self.student(
+                    student_images,
+                    return_features=True,
+                )
+                teacher_feat_list, student_feat_list = self._aligned_features(
+                    teacher_feats,
+                    student_feats,
+                )
                 kd_loss = self.distillation_loss(
                     student_logits,
                     teacher_logits,
