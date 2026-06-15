@@ -573,11 +573,6 @@ def _create_model(cfg, device, checkpoint_path=None, pretrained=None):
         print(f"启用 DataParallel: {torch.cuda.device_count()} 张 GPU")
         teacher = nn.DataParallel(teacher)
 
-    # torch.compile 图优化：减少 kernel launch 开销，提升 GPU 占用
-    if cfg.get("use_torch_compile") and device.type == "cuda":
-        print("Compiling model with torch.compile (mode='reduce-overhead')...")
-        teacher = torch.compile(teacher, mode="reduce-overhead")
-
     return teacher
 
 

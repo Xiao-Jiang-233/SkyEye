@@ -61,9 +61,6 @@ def run_distillation(resume_path=None):
     if device.type == "cuda" and torch.cuda.device_count() > 1:
         print(f"启用 DataParallel: {torch.cuda.device_count()} 张 GPU")
         student = torch.nn.DataParallel(student)
-    if cfg.get("use_torch_compile") and device.type == "cuda":
-        print("Compiling student model with torch.compile (mode='reduce-overhead')...")
-        student = torch.compile(student, mode="reduce-overhead")
     print("Student model created.")
 
     # 3) 数据加载

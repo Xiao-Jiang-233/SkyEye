@@ -145,8 +145,6 @@ CONFIG = {
     "num_workers": _auto_num_workers(),  # 自适应：Win→4, Linux→min(8, cpu//2)
     "prefetch_factor": 4,          # DataLoader 预取队列深度（默认 2），加大让 GPU 不等 CPU
     "use_channels_last": True,     # NHWC 内存格式 → tensor core 吞吐 +10-20%（仅 CUDA 生效）
-    # torch.compile 需 Triton（仅 Linux），Windows 上自动关闭
-    "use_torch_compile": sys.platform != "win32",  # Linux → inductor 编译加速
     "training_backup_keep": 3,   # 完整训练周期备份保留数量（含优化器/EMA，文件较大）
     "teacher_resume_backup": None,  # e.g. results/checkpoints/teacher/teacher_backup_epoch_08.pth
     "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
