@@ -126,10 +126,6 @@ class WeatherEfficientNet(nn.Module):
             return logits, self.intermediate_features
         return logits
 
-    def get_stage_channels(self):
-        """返回按空间缩放倍率排序的 stage 通道数。"""
-        return [stage["channels"] for stage in self._stage_info]
-
     def get_stage_info(self):
         """返回特征蒸馏使用的 stage 元数据副本。"""
         return [dict(stage) for stage in self._stage_info]

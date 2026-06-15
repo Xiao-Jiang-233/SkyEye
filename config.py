@@ -105,7 +105,7 @@ CONFIG = {
     # active_class_names = class_names - skip_classes，模型实际输出的类别（推理/偏差必须用这个）
     "teacher_img_size": 384,
     "student_img_size": 256,
-    "teacher_batch_size": 11,
+    "teacher_batch_size": 16,
     "kd_batch_size": 8,
     "teacher_crop_pct": 1.0,
     "student_crop_pct": 0.95,

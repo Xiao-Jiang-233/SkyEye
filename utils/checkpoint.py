@@ -55,11 +55,6 @@ def atomic_torch_save(payload, path):
             os.remove(temp_path)
 
 
-def atomic_save_state_dict(model, path):
-    """原子保存解包后的模型 state_dict。"""
-    atomic_torch_save(unwrap_model(model).state_dict(), path)
-
-
 def capture_random_state():
     """保存可由 weights_only=True 安全加载的随机数状态。"""
     numpy_state = np.random.get_state()

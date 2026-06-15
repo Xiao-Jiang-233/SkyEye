@@ -286,7 +286,7 @@ def predict_batch(
     image_paths = list(image_paths)
     if not image_paths:
         return []
-    batch_size = batch_size or CONFIG.get("inference_batch_size", 16)
+    batch_size = batch_size or CONFIG.get("inference_batch_size", 4)
     if batch_size <= 0:
         raise ValueError("batch_size 必须大于 0")
 

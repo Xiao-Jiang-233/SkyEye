@@ -40,7 +40,6 @@ dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练
 | `_OVERVIEW.md`           | 项目介绍，**从 README.md 自动同步**，请勿手动编辑，修改 README.md 后 pull 即可 |
 | `docs/接口文档.md`                        | 模块 API 接口文档                                                              |
 | `docs/design-efficientnet-kd-pruning.md`  | 技术方案设计文档                                                               |
-| `docs/plan-efficientnet-kd-pruning.md`    | 实施计划                                                                       |
 | `docs/competition-rules.md`               | 比赛规则文件                                                                   |
 | `docs/competition-faq.md`                 | 比赛 FAQ                                                                       |
 | `app_spec.yml`                            | 定义模型输入输出，用于部署服务（待创建）                                       |

@@ -13,8 +13,6 @@ import onnxruntime as ort
 import numpy as np
 import time
 
-import torch.nn as nn
-
 from config import CONFIG
 from models.weather_efficientnet import WeatherEfficientNet
 from utils.artifacts import (

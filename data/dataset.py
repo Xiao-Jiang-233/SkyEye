@@ -289,11 +289,7 @@ def _get_data_roots():
     if isinstance(raw, list) and raw:
         return [_normalize_entry(e) for e in raw]
 
-    # --- 向后兼容：旧版 data_root ---
-    if "data_root" in cfg:
-        return [_normalize_entry(cfg["data_root"])]
-
-    raise ValueError("config 中缺少 data_roots 或 data_root，请至少配置一个数据源路径")
+    raise ValueError("config 中缺少 data_roots，请至少配置一个数据源路径")
 
 
 def _resolve_src_dir(entry):
@@ -880,7 +876,7 @@ def create_dataloaders(
         val_idx,
     )
 
-    prefetch = cfg.get("prefetch_factor", 2)
+    prefetch = cfg.get("prefetch_factor", 4)
     train_loader = DataLoader(
         train_ds, batch_size=bs, shuffle=True,
         num_workers=nw, pin_memory=torch.cuda.is_available(),

@@ -1,6 +1,6 @@
-# EfficientNet + 知识蒸馏 + 结构化剪枝 — 设计文档（修订版）
+# ConvNeXt-Small + DKD 蒸馏 + MobileNetV4 — 设计文档
 
-> 日期：2026-06-08（修订） | 项目：SkyEye | 赛题：智海算法调优 | 状态：教师训练已完成
+> 日期：2026-06-15（修订） | 项目：SkyEye | 赛题：智海算法调优 | 状态：教师训练中
 
 ## 一、比赛规则（来源：官方规则文件 + FAQ）
 
@@ -75,32 +75,14 @@ MobileNetV4-Conv-Medium (学生, 256px, 蒸馏后)
 weather_model.onnx → CPU 推理
 ```
 
-**剪枝与量化均为可选实验**：默认部署 MobileNetV4 FP32 ONNX。动态 INT8 在当前 Ryzen/ORT 环境中显著减速，不能作为默认路径。
+**剪枝已移除、INT8 可选**：默认部署 MobileNetV4 FP32 ONNX。无参数限制无需剪枝；动态 INT8 在当前 Ryzen/ORT 环境中显著减速，不能作为默认路径。
 
-### 4.2 剪枝策略调整
-
-| 项 | 旧 | 新 |
-|----|----|----|
-| 是否必要 | 是（为 ≤3M）| **否**（无参数限制）|
-| 触发条件 | 默认执行 | **仅当 FP32 ONNX 在目标低配 CPU 上超时** |
-| 剪枝率 | 40% | **20-25%**（轻量，保精度） |
-| 方式 | 渐进式 2 轮 | **一次性**（中等剪枝率下一次性和渐进等价）|
-
-原因：
-1. F1 是主排序指标，剪枝丢的每一分都可能直接拉低排名
-2. MobileNetV4-Medium@256 的 FP32 ONNX 已有较高 CPU 吞吐
-3. 速度 tiebreaker 只在 F1 相同时触发，优先级低
-
-### 4.3 推理速度优化（tiebreaker 相关）
-
-即使不剪枝，以下手段也能有效加速 CPU 推理：
+### 4.2 推理速度优化（tiebreaker 相关）
 
 - **FP32 ONNX 图优化**：当前默认且实测最快
-- **静态 INT8/QAT**：仅在真实数据校准和目标 CPU 实测后考虑；不使用动态 INT8
 - **ONNX Runtime 线程数调优**：匹配评测 CPU 核数
 - **批处理推理**：一次喂多张图，减少 Python 循环和 ONNX session 调用开销
 - **图像预处理管线化**：numpy/opencv 批量 Resize→CenterCrop→Normalize
-- 如果还不够：**轻量剪枝 20-25%**（一次性 L2 结构化剪枝 + 10 epoch 微调）
 
 ## 五、训练策略
 
@@ -133,20 +115,12 @@ Loss = CE(student, labels)
 参数：T=4, α=1, β=8, DKD warmup=4, feature_weight=0.1,
 epochs=20, lr=3e-4, LR warmup=2
 
-### 5.3 可选：轻量剪枝（仅当需要时）
-
-```
-加载蒸馏 B0 → 一次性 L2 结构化剪枝 25% → 微调 10 epoch → 固化 → ONNX INT8
-```
-
 ## 六、推理与导出
 
 ```
-PyTorch B0 (.pth)
-  → torch.onnx.export (opset=13, dynamic_batch=True)
+MobileNetV4-Medium@256 (.pth)
+  → torch.onnx.export (opset=17, dynamic_batch=True)
   → weather_model.onnx (FP32)
-  → onnxruntime.quantization.quantize_dynamic (QInt8)
-  → weather_model_int8.onnx
 ```
 
 ## 七、关键参数
@@ -171,18 +145,14 @@ PyTorch B0 (.pth)
 | `dkd_beta` | 8.0 | NCKD 权重 |
 | `dkd_warmup_epochs` | 4 | 前 4 轮升权，保留 17 轮完整 DKD |
 | `label_smoothing` | 0.0 | |
-| `prune_ratio` | 0.25（可选）| 仅速度需要时启用 |
-| `prune_iterations` | 1（可选）| 一次性剪枝 |
-
 ## 八、预期与实际效果
 
 | 阶段 | 模型 | Macro F1（预期） | Macro F1（实际） | 备注 |
 |------|------|:---:|:---:|------|
 | Historical Teacher | EfficientNet-B4 | ~0.88 | **0.8735** | 旧架构固定 15% Holdout Raw |
-| Teacher | ConvNeXt-Small@384 | — | — | 待重新训练 |
+| Teacher | ConvNeXt-Small@384 | — | — | 训练中 |
 | KD 蒸馏 | MobileNetV4-Medium@256 | — | — | 待训练 |
-| ONNX | FP32 CPU | — | — | 动态 INT8 默认关闭 |
-| +轻量剪枝(可选) | B0 pruned 25% | ~0.84 | — | 仅速度需要时启用 |
+| ONNX | FP32 CPU | — | — | 待导出 |
 
 ## 九、目录结构（不变）
 
@@ -196,12 +166,11 @@ SkyEye/
 │   ├── dataset.py                  # 多源合并 + DataLoader
 │   └── augmentations.py            # RandAugment + MixUp
 ├── models/
-│   ├── weather_efficientnet.py     # EfficientNet 封装
-│   └── distill_wrapper.py          # 蒸馏训练器
+│   ├── weather_efficientnet.py     # timm 骨干封装
+│   └── distill_wrapper.py          # DKD 蒸馏训练器
 ├── training/
-│   ├── train_teacher.py            # 教师训练（CrossEntropy+MixUp+EMA+BF16）
-│   ├── distill_student.py          # 知识蒸馏
-│   └── prune_finetune.py           # 剪枝 + 微调（可选）
+│   ├── train_teacher.py            # 教师训练（单阶段 Cosine + CE + MixUp + EMA）
+│   └── distill_student.py          # 知识蒸馏
 ├── inference/
 │   ├── export_onnx.py              # ONNX + INT8 + 测速
 │   └── infer.py                    # 单张/批量推理
