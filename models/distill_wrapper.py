@@ -330,13 +330,13 @@ class DistillationTrainer:
         Returns:
             tuple: (total_loss, kd_loss, feat_loss, preds, grad_norm)
         """
-        images, labels = images.to(self.device), labels.to(self.device)
+        images = images.to(self.device, non_blocking=True)
+        labels = labels.to(self.device, non_blocking=True)
         student_images = self._student_images(images)
-        # channels_last (NHWC): 减少 tensor core 访存，+10-20% 吞吐
         if self.cfg.get("use_channels_last") and self.device.type == "cuda":
             images = images.to(memory_format=torch.channels_last)
             student_images = student_images.to(
-                memory_format=torch.channels_last
+                memory_format=torch.channels_last,
             )
 
         # 获取 Teacher 输出（无梯度）
@@ -376,7 +376,7 @@ class DistillationTrainer:
             total_loss = kd_loss + self.cfg["kd_feature_weight"] * feat_loss
 
         # 反向传播
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         if self.scaler:
             self.scaler.scale(total_loss).backward()
             self.scaler.unscale_(optimizer)
@@ -426,6 +426,7 @@ class DistillationTrainer:
             self._optimizer_parameters,
             lr=self.cfg["kd_lr"],
             weight_decay=1e-4,
+            fused=self.device.type == "cuda",
         )
 
         # DKD 预热轮数验证
@@ -740,14 +741,14 @@ class DistillationTrainer:
         total_samples = 0
 
         for images, labels in loader:
-            images = images.to(self.device)
+            images = images.to(self.device, non_blocking=True)
             student_images = self._student_images(images)
             if self.cfg.get("use_channels_last") and self.device.type == "cuda":
                 images = images.to(memory_format=torch.channels_last)
                 student_images = student_images.to(
-                    memory_format=torch.channels_last
+                    memory_format=torch.channels_last,
                 )
-            labels_device = labels.to(self.device)
+            labels_device = labels.to(self.device, non_blocking=True)
             with autocast(
                 self.device.type,
                 dtype=self.amp_dtype,

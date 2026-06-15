@@ -343,10 +343,10 @@ def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
     total_samples = 0
 
     for images, labels in loader:
-        images = images.to(device)
+        images = images.to(device, non_blocking=True)
         if eval_cfg.get("use_channels_last") and device.type == "cuda":
             images = images.to(memory_format=torch.channels_last)
-        labels_device = labels.to(device)
+        labels_device = labels.to(device, non_blocking=True)
         logits = model(images)
         batch_size = labels_device.size(0)
 
@@ -439,7 +439,11 @@ def _create_teacher_optimizer(cfg, teacher, lr_scale=1.0):
             "group_name": group_name,
         })
 
-    return optim.AdamW(param_groups)
+    # fused AdamW 仅 CUDA 可用，CPU 上回退 foreach（PyTorch 默认）
+    use_fused = any(
+        p.is_cuda for group in param_groups for p in group["params"]
+    )
+    return optim.AdamW(param_groups, fused=use_fused)
 
 
 def _optimizer_scope_lrs(optimizer):
@@ -743,12 +747,13 @@ def train_teacher(resume_path=None):
 
         pbar = tqdm(train_loader, desc=f"Epoch {epoch_label}/{total-1}")
         for images, labels in pbar:
-            images, labels = images.to(device), labels.to(device)
+            images = images.to(device, non_blocking=True)
+            labels = labels.to(device, non_blocking=True)
             if cfg.get("use_channels_last") and device.type == "cuda":
                 images = images.to(memory_format=torch.channels_last)
             mixed_images, labels_a, labels_b, lam = mixup_data(images, labels, mixup_alpha)
 
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             with autocast('cuda', dtype=amp_dtype, enabled=use_amp):
                 logits = teacher(mixed_images)
                 loss = lam * criterion(logits, labels_a) + (1 - lam) * criterion(logits, labels_b)
