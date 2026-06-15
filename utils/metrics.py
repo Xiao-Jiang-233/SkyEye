@@ -17,15 +17,30 @@ def compute_metrics(all_labels, all_preds, class_names):
     """
     labels_arr = np.array(all_labels)
     preds_arr = np.array(all_preds)
+    label_indices = np.arange(len(class_names))
 
-    f1 = f1_score(labels_arr, preds_arr, average='macro')
-    per_class_f1 = f1_score(labels_arr, preds_arr, average=None)
+    f1 = f1_score(
+        labels_arr,
+        preds_arr,
+        labels=label_indices,
+        average='macro',
+        zero_division=0,
+    )
+    per_class_f1 = f1_score(
+        labels_arr,
+        preds_arr,
+        labels=label_indices,
+        average=None,
+        zero_division=0,
+    )
     accuracy = (preds_arr == labels_arr).mean() * 100
-    cm = confusion_matrix(labels_arr, preds_arr)
+    cm = confusion_matrix(labels_arr, preds_arr, labels=label_indices)
     report = classification_report(
         labels_arr, preds_arr,
+        labels=label_indices,
         target_names=class_names,
         digits=4,
+        zero_division=0,
     )
 
     # 构建 per-class F1 字典
@@ -107,3 +122,4 @@ def confusion_rate(metrics, source_name, target_name, class_names):
     if source_total == 0:
         return 0.0
     return float(matrix[source_idx, target_idx] / source_total)
+

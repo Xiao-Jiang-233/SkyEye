@@ -537,10 +537,6 @@ class DistillationTrainer:
             train_kd_sum = 0.0
             train_feature_sum = 0.0
             train_samples = 0
-            train_confusion = np.zeros(
-                (len(self.class_names), len(self.class_names)),
-                dtype=np.float64,
-            )
             grad_norm_sum = 0.0
             grad_norm_max = 0.0
             grad_norm_steps = 0
@@ -548,7 +544,7 @@ class DistillationTrainer:
 
             pbar = tqdm(train_loader, desc=f"KD Epoch {global_epoch}/{self.cfg['kd_epochs']}")
             for images, labels in pbar:
-                total, kd, feat, preds, grad_norm = self.train_step(
+                total, kd, feat, _preds, grad_norm = self.train_step(
                     images,
                     labels,
                     optimizer,
@@ -560,13 +556,6 @@ class DistillationTrainer:
                 train_feature_sum += feat * batch_size
                 train_samples += batch_size
 
-                labels_numpy = labels.numpy()
-                preds_numpy = preds.cpu().numpy()
-                np.add.at(
-                    train_confusion,
-                    (labels_numpy, preds_numpy),
-                    1,
-                )
                 grad_norm_sum += grad_norm
                 if not np.isfinite(grad_norm):
                     grad_norm_max = grad_norm
@@ -585,10 +574,6 @@ class DistillationTrainer:
 
             # --- Validate ---
             val_metrics = self.evaluate(val_loader)
-            train_metrics = metrics_from_confusion(
-                train_confusion,
-                self.class_names,
-            )
             train_total = train_total_sum / train_samples
             train_kd = train_kd_sum / train_samples
             train_feature = train_feature_sum / train_samples
@@ -618,7 +603,6 @@ class DistillationTrainer:
                 f"DKD+CE={train_kd:.4f} | "
                 f"DKD Scale={dkd_scale:.2f} | "
                 f"Feature={train_feature:.4f} | "
-                f"Augmented F1={train_metrics['f1_macro']:.4f} | "
                 f"LR={epoch_lr:.3e} | "
                 f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
             )
@@ -643,7 +627,6 @@ class DistillationTrainer:
                 "DKD_CE_Loss": train_kd,
                 "DKD_Scale": dkd_scale,
                 "Feature_Loss": train_feature,
-                "Augmented_F1_Macro": train_metrics["f1_macro"],
                 "Learning_Rate": epoch_lr,
                 "Grad_Norm_Mean": avg_grad_norm,
                 "Grad_Norm_Max": grad_norm_max,
@@ -741,14 +724,15 @@ class DistillationTrainer:
 
     @torch.no_grad()
     def evaluate(self, loader):
-        """一次师生前向返回 raw 指标与 raw 蒸馏损失。"""
+        """一次师生前向返回 raw 指标与 raw 蒸馏损失。GPU 侧累计混淆矩阵。"""
         self.teacher.eval()
         self.student.eval()
         self.proj_layers.eval()
         num_classes = len(self.class_names)
-        raw_confusion = np.zeros(
+        raw_confusion = torch.zeros(
             (num_classes, num_classes),
-            dtype=np.float64,
+            device=self.device,
+            dtype=torch.float64,
         )
         total_loss_sum = 0.0
         kd_loss_sum = 0.0
@@ -758,7 +742,6 @@ class DistillationTrainer:
         for images, labels in loader:
             images = images.to(self.device)
             student_images = self._student_images(images)
-            # channels_last (NHWC): 与训练时保持一致的 tensor core 路径
             if self.cfg.get("use_channels_last") and self.device.type == "cuda":
                 images = images.to(memory_format=torch.channels_last)
                 student_images = student_images.to(
@@ -802,12 +785,14 @@ class DistillationTrainer:
             feature_loss_sum += feat_loss.item() * batch_size
             total_samples += batch_size
 
-            raw_preds = student_logits.argmax(dim=1).cpu().numpy()
-            labels_numpy = labels.numpy()
-            np.add.at(raw_confusion, (labels_numpy, raw_preds), 1)
+            preds = student_logits.argmax(dim=1)
+            indices = labels_device * num_classes + preds
+            raw_confusion += torch.bincount(
+                indices, minlength=num_classes * num_classes,
+            ).view(num_classes, num_classes)
 
         raw_metrics = metrics_from_confusion(
-            raw_confusion,
+            raw_confusion.cpu().numpy(),
             self.class_names,
         )
         raw_metrics.update({

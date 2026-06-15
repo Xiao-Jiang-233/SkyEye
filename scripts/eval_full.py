@@ -127,8 +127,21 @@ def main():
             all_labels.extend(labels.numpy() if isinstance(labels, torch.Tensor) else labels)
 
     # 指标
-    macro_f1 = f1_score(all_labels, all_preds, average='macro')
-    per_class_f1 = f1_score(all_labels, all_preds, average=None)
+    label_indices = np.arange(len(class_names))
+    macro_f1 = f1_score(
+        all_labels,
+        all_preds,
+        labels=label_indices,
+        average='macro',
+        zero_division=0,
+    )
+    per_class_f1 = f1_score(
+        all_labels,
+        all_preds,
+        labels=label_indices,
+        average=None,
+        zero_division=0,
+    )
     acc = (np.array(all_preds) == np.array(all_labels)).mean() * 100
 
     # 从路径提取模型名用于显示
@@ -148,10 +161,20 @@ def main():
     print(f"{'='*60}")
 
     # 分类报告
-    print(f"\n{classification_report(all_labels, all_preds, target_names=class_names, digits=4)}")
+    print(
+        "\n"
+        + classification_report(
+            all_labels,
+            all_preds,
+            labels=label_indices,
+            target_names=class_names,
+            digits=4,
+            zero_division=0,
+        )
+    )
 
     # 混淆矩阵
-    cm = confusion_matrix(all_labels, all_preds)
+    cm = confusion_matrix(all_labels, all_preds, labels=label_indices)
     print("Confusion Matrix (行=真实, 列=预测):")
     header = "        " + "".join(f"{n:>7s}" for n in class_names)
     print(header)

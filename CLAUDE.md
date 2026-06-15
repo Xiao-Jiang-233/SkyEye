@@ -166,8 +166,8 @@ tensorboard --logdir results/tb_results/
 - **SAM 对该任务无效**：SAM rho=0.05 导致 Macro F1 从 0.8931 跌到 0.8744，sunny recall 和 cloudy precision 双降，训练时间翻倍。已移除
 - **cloudy↔sunny 是最大混淆对**：sunny→cloudy 1350（13.5%），rainy→cloudy 1248（12.5%），foggy→cloudy 1231（12.3%）。cloudy 精度仅 0.6877，是核心瓶颈
 - **thundery/snowy 几乎完美**：F1 > 0.96，特征鲜明
-- **教师训练指标口径**：训练侧记录 `MixUp Weighted F1`；每轮仅验证 EMA，并按 EMA Macro F1 选择最佳 checkpoint
-- **蒸馏训练指标口径**：训练侧记录增强样本上的 `Augmented F1`；验证侧记录 Objective/KD/Feature loss，最佳学生按 `Val Macro F1` 选择
+- **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm；每轮仅验证 EMA，并按 EMA Macro F1 选择最佳 checkpoint
+- **蒸馏训练指标口径**：训练侧记录 Objective/KD/Feature loss；验证侧记录同口径 loss + F1/Acc，最佳学生按 `Val Macro F1` 选择
 
 ## 注意事项
 

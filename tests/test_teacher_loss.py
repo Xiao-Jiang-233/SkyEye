@@ -389,8 +389,8 @@ class EvaluationTests(unittest.TestCase):
             cfg=None,
         )
 
-        self.assertEqual(metrics["raw"]["accuracy"], 100.0)
-        self.assertEqual(metrics["raw"]["f1_macro"], 1.0)
+        self.assertEqual(metrics["accuracy"], 100.0)
+        self.assertEqual(metrics["f1_macro"], 1.0)
 
 
 if __name__ == "__main__":

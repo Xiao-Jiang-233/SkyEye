@@ -326,50 +326,24 @@ class EMA:
 # ============================================================
 # Evaluate
 # ============================================================
-def _update_mixup_confusion(
-        confusion,
-        preds,
-        labels_a,
-        labels_b,
-        lam,
-):
-    """按 MixUp 权重累计真实标签到预测标签的混淆矩阵。"""
-    num_classes = confusion.shape[0]
-    preds = preds.detach().to("cpu", dtype=torch.int64)
-    labels_a = labels_a.detach().to("cpu", dtype=torch.int64)
-    labels_b = labels_b.detach().to("cpu", dtype=torch.int64)
-
-    indices_a = labels_a * num_classes + preds
-    indices_b = labels_b * num_classes + preds
-    counts_a = torch.bincount(
-        indices_a,
-        minlength=num_classes * num_classes,
-    ).reshape(num_classes, num_classes)
-    counts_b = torch.bincount(
-        indices_b,
-        minlength=num_classes * num_classes,
-    ).reshape(num_classes, num_classes)
-    confusion += lam * counts_a.numpy()
-    confusion += (1 - lam) * counts_b.numpy()
-
-
 @torch.no_grad()
 def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
     """
     对传入模型一次前向计算验证指标。
 
-    教师训练循环传入 EMA 权重；raw 指标用于选优。
+    教师训练循环传入 EMA 权重；GPU 侧累计混淆矩阵，epoch 结束只传回 CPU 一次。
     """
     model.eval()
     num_classes = len(class_names)
-    raw_confusion = np.zeros((num_classes, num_classes), dtype=np.float64)
+    raw_confusion = torch.zeros(
+        (num_classes, num_classes), device=device, dtype=torch.float64,
+    )
     eval_cfg = cfg or CONFIG
     total_loss = 0.0
     total_samples = 0
 
     for images, labels in loader:
         images = images.to(device)
-        # channels_last (NHWC): 与训练时保持一致的 tensor core 路径
         if eval_cfg.get("use_channels_last") and device.type == "cuda":
             images = images.to(memory_format=torch.channels_last)
         labels_device = labels.to(device)
@@ -380,11 +354,15 @@ def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
             total_loss += criterion(logits, labels_device).item() * batch_size
         total_samples += batch_size
 
-        raw_preds = logits.argmax(dim=1).cpu().numpy()
-        labels_numpy = labels.numpy()
-        np.add.at(raw_confusion, (labels_numpy, raw_preds), 1)
+        preds = logits.argmax(dim=1)
+        indices = labels_device * num_classes + preds
+        raw_confusion += torch.bincount(
+            indices, minlength=num_classes * num_classes,
+        ).view(num_classes, num_classes)
 
-    raw_metrics = _metrics_from_confusion(raw_confusion, class_names)
+    raw_metrics = _metrics_from_confusion(
+        raw_confusion.cpu().numpy(), class_names,
+    )
     raw_metrics["objective_loss"] = (
         total_loss / total_samples
         if criterion is not None and total_samples > 0
@@ -756,10 +734,6 @@ def train_teacher(resume_path=None):
 
         teacher.train()
         train_loss = 0.0
-        train_confusion = np.zeros(
-            (len(class_names), len(class_names)),
-            dtype=np.float64,
-        )
         grad_norm_sum = 0.0
         grad_norm_max = 0.0
         grad_norm_steps = 0
@@ -770,7 +744,6 @@ def train_teacher(resume_path=None):
         pbar = tqdm(train_loader, desc=f"Epoch {epoch_label}/{total-1}")
         for images, labels in pbar:
             images, labels = images.to(device), labels.to(device)
-            # channels_last (NHWC): 减少 tensor core 访存，+10-20% 吞吐
             if cfg.get("use_channels_last") and device.type == "cuda":
                 images = images.to(memory_format=torch.channels_last)
             mixed_images, labels_a, labels_b, lam = mixup_data(images, labels, mixup_alpha)
@@ -796,13 +769,6 @@ def train_teacher(resume_path=None):
                 )
                 optimizer.step()
 
-            _update_mixup_confusion(
-                train_confusion,
-                logits.argmax(dim=1),
-                labels_a,
-                labels_b,
-                lam,
-            )
             grad_norm_value = float(grad_norm.detach().cpu())
             grad_norm_sum += grad_norm_value
             if not np.isfinite(grad_norm_value):
@@ -819,11 +785,6 @@ def train_teacher(resume_path=None):
 
         scheduler.step()
 
-        train_metrics = _metrics_from_confusion(
-            train_confusion,
-            class_names,
-        )
-        train_mixup_f1 = train_metrics["f1_macro"]
         avg_grad_norm = (
             grad_norm_sum / grad_norm_steps
             if grad_norm_steps > 0
@@ -864,8 +825,7 @@ def train_teacher(resume_path=None):
 
         print(
             f"Epoch {epoch_label}: "
-            f"Train Objective={avg_loss:.4f} | "
-            f"MixUp Weighted F1={train_mixup_f1:.4f} | "
+            f"Train Loss={avg_loss:.4f} | "
             f"LR={backbone_lr:.3e}/{head_lr:.3e} (backbone/head) | "
             f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
         )
@@ -885,7 +845,6 @@ def train_teacher(resume_path=None):
 
         logger.log_metrics("train", {
             "Objective_Loss": avg_loss,
-            "MixUp_Weighted_F1": train_mixup_f1,
             "Learning_Rate": backbone_lr,
             "Backbone_Learning_Rate": backbone_lr,
             "Head_Learning_Rate": head_lr,
