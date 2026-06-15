@@ -23,19 +23,6 @@ from utils.artifacts import (
     load_manifest,
     write_manifest,
 )
-from utils.logit_bias import build_logit_bias, get_logit_bias_config
-
-
-class LogitBiasWrapper(nn.Module):
-    """将 logit bias 烘焙到模型图中（logits - bias），确保 ONNX 导出包含 bias 逻辑。"""
-
-    def __init__(self, model, bias):
-        super().__init__()
-        self.model = model
-        self.register_buffer('bias', bias)
-
-    def forward(self, x):
-        return self.model(x) - self.bias
 
 
 def export_to_onnx(model_path, onnx_path=None):
@@ -66,19 +53,6 @@ def export_to_onnx(model_path, onnx_path=None):
         weights_only=True,
     ))
     model.eval()
-
-    # 烘焙 logit bias 到模型中（确保 ONNX 输出与训练时验证行为一致）
-    bias = build_logit_bias(
-        cfg["active_class_names"],
-        cfg,
-        "student",
-    )
-    if bias.any():
-        model = LogitBiasWrapper(model, bias.to(device))
-        print(
-            "✓ Student logit bias baked into ONNX model: "
-            f"{get_logit_bias_config(cfg, 'student')}"
-        )
 
     student_size = cfg["student_img_size"]
     dummy_input = torch.randn(

@@ -2,8 +2,6 @@
 """单张/批量推理脚本
 
 加载优先顺序：INT8 ONNX → FP32 ONNX → PyTorch 权重
-Logit bias 已烘焙在 ONNX 模型中（导出时通过 LogitBiasWrapper），
-PyTorch 回退路径手动应用 bias，与训练时验证行为一致。
 """
 import os
 import torch
@@ -14,7 +12,6 @@ from torchvision.transforms import InterpolationMode
 
 from config import CONFIG
 from utils.artifacts import validate_deployment_artifact
-from utils.logit_bias import build_logit_bias
 
 
 def _get_transform(img_size=256, crop_pct=0.95):
@@ -34,11 +31,7 @@ def _get_transform(img_size=256, crop_pct=0.95):
 
 
 class ONNXPredictor:
-    """ONNX Runtime 推理包装器，提供与 nn.Module 兼容的调用接口。
-
-    输出 logits 已通过烘焙在 ONNX 图中的 bias 调整（logits - bias），
-    与训练时验证行为一致。
-    """
+    """ONNX Runtime 推理包装器，提供与 nn.Module 兼容的调用接口。"""
 
     def __init__(self, session):
         self.session = session
@@ -61,20 +54,14 @@ class ONNXPredictor:
 
 
 class PyTorchPredictor:
-    """PyTorch 推理包装器（兜底路径），手动应用 logit bias。
+    """PyTorch 推理包装器（兜底路径）。"""
 
-    注意：ONNX 路径中 bias 已烘焙在模型图中，此处仅用于 PyTorch 回退。
-    """
-
-    def __init__(self, module, device, bias_tensor):
+    def __init__(self, module, device):
         self.module = module
         self._device = device
-        self.bias = bias_tensor.to(device) if bias_tensor is not None else None
 
     def __call__(self, tensor):
         logits = self.module(tensor.to(self._device))
-        if self.bias is not None:
-            logits = logits - self.bias.unsqueeze(0)
         return logits.cpu()
 
     def eval(self):
@@ -84,8 +71,6 @@ class PyTorchPredictor:
     def to(self, device):
         self._device = device
         self.module.to(device)
-        if self.bias is not None:
-            self.bias = self.bias.to(device)
         return self
 
     def parameters(self):
@@ -190,13 +175,8 @@ def load_model(model_path=None, device=None):
     model.to(device)
     model.eval()
 
-    bias = build_logit_bias(
-        cfg["active_class_names"],
-        cfg,
-        "student",
-    )
     print(f"Model loaded: {model_path}  (PyTorch fallback)")
-    return PyTorchPredictor(model, device, bias), device
+    return PyTorchPredictor(model, device), device
 
 
 @torch.no_grad()

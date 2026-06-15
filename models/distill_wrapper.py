@@ -29,7 +29,6 @@ from utils.checkpoint import (
     unwrap_model,
 )
 from utils.logger import TrainLogger
-from utils.logit_bias import build_logit_bias
 from utils.metrics import confusion_rate, metrics_from_confusion
 
 
@@ -409,8 +408,8 @@ class DistillationTrainer:
         完整蒸馏训练循环
 
         每个 epoch 保存完整训练周期备份，每轮刷新 TensorBoard。
-        训练侧记录增强样本指标，验证侧同时记录 raw/biased 指标。
-        最佳学生仅按 Val Raw Macro F1 选择。
+        训练侧记录增强样本指标，验证侧记录 raw 指标。
+        最佳学生仅按 Val Macro F1 选择。
 
         Args:
             train_loader: DataLoader
@@ -442,7 +441,7 @@ class DistillationTrainer:
         else:
             scheduler = CosineAnnealingLR(optimizer, T_max=self.cfg["kd_epochs"])
 
-        best_raw_f1 = 0.0
+        best_f1 = 0.0
         best_student_state = None
         start_epoch = 0
         backup = None
@@ -471,7 +470,7 @@ class DistillationTrainer:
                 raise RuntimeError(
                     "蒸馏训练周期备份总轮数与当前配置不一致"
                 )
-            if backup.get("best_metric") != "val_raw_macro_f1":
+            if backup.get("best_metric") != "val_macro_f1":
                 raise RuntimeError(
                     "蒸馏训练周期备份的最佳指标口径与当前代码不一致"
                 )
@@ -505,12 +504,12 @@ class DistillationTrainer:
                 val_loader,
             )
             start_epoch = int(backup["next_epoch_index"])
-            best_raw_f1 = float(backup["best_f1"])
+            best_f1 = float(backup["best_f1"])
             best_student_state = backup["best_student_state"]
             print(
                 f"已恢复蒸馏训练周期备份: {resume_path} "
                 f"(next_epoch={start_epoch + 1}, "
-                f"best_raw_f1={best_raw_f1:.4f})"
+                f"best_f1={best_f1:.4f})"
             )
 
         logger = TrainLogger(
@@ -588,19 +587,17 @@ class DistillationTrainer:
             train_feature = train_feature_sum / train_samples
             avg_grad_norm = grad_norm_sum / grad_norm_steps
 
-            raw_metrics = val_metrics["raw"]
-            biased_metrics = val_metrics["biased"]
-            cloudy_precision = raw_metrics["per_class_precision"].get(
+            cloudy_precision = val_metrics["per_class_precision"].get(
                 "cloudy",
                 0.0,
             )
-            cloudy_recall = raw_metrics["per_class_recall"].get(
+            cloudy_recall = val_metrics["per_class_recall"].get(
                 "cloudy",
                 0.0,
             )
             confusion_rates = {
                 source_name: confusion_rate(
-                    raw_metrics,
+                    val_metrics,
                     source_name,
                     "cloudy",
                     self.class_names,
@@ -619,18 +616,16 @@ class DistillationTrainer:
                 f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
             )
             print(
-                f"  Val Raw: Objective={raw_metrics['objective_loss']:.4f} | "
-                f"DKD+CE={raw_metrics['kd_loss']:.4f} | "
-                f"Feature={raw_metrics['feature_loss']:.4f} | "
-                f"F1={raw_metrics['f1_macro']:.4f} | "
-                f"Acc={raw_metrics['accuracy']:.2f}% | "
-                f"Biased F1={biased_metrics['f1_macro']:.4f} | "
-                f"Acc={biased_metrics['accuracy']:.2f}%"
+                f"  Val: Objective={val_metrics['objective_loss']:.4f} | "
+                f"DKD+CE={val_metrics['kd_loss']:.4f} | "
+                f"Feature={val_metrics['feature_loss']:.4f} | "
+                f"F1={val_metrics['f1_macro']:.4f} | "
+                f"Acc={val_metrics['accuracy']:.2f}%"
             )
             print(
-                f"  Cloudy Raw: P={cloudy_precision:.4f} | "
+                f"  Cloudy: P={cloudy_precision:.4f} | "
                 f"R={cloudy_recall:.4f} | "
-                f"F1={raw_metrics['per_class_f1'].get('cloudy', 0.0):.4f} | "
+                f"F1={val_metrics['per_class_f1'].get('cloudy', 0.0):.4f} | "
                 f"->cloudy sunny={confusion_rates['sunny']:.2%}, "
                 f"rainy={confusion_rates['rainy']:.2%}, "
                 f"foggy={confusion_rates['foggy']:.2%}"
@@ -648,30 +643,19 @@ class DistillationTrainer:
             }, global_epoch)
 
             raw_log_metrics = {
-                "Objective_Loss": raw_metrics["objective_loss"],
-                "DKD_CE_Loss": raw_metrics["kd_loss"],
-                "Feature_Loss": raw_metrics["feature_loss"],
-                "F1_Macro": raw_metrics["f1_macro"],
-                "Acc": raw_metrics["accuracy"],
+                "Objective_Loss": val_metrics["objective_loss"],
+                "DKD_CE_Loss": val_metrics["kd_loss"],
+                "Feature_Loss": val_metrics["feature_loss"],
+                "F1_Macro": val_metrics["f1_macro"],
+                "Acc": val_metrics["accuracy"],
                 "Cloudy_Precision": cloudy_precision,
                 "Cloudy_Recall": cloudy_recall,
             }
-            for cls_name, cls_f1 in raw_metrics["per_class_f1"].items():
+            for cls_name, cls_f1 in val_metrics["per_class_f1"].items():
                 raw_log_metrics[f"F1_{cls_name}"] = cls_f1
-            logger.log_metrics("val_raw", raw_log_metrics, global_epoch)
+            logger.log_metrics("val", raw_log_metrics, global_epoch)
 
-            biased_log_metrics = {
-                "F1_Macro": biased_metrics["f1_macro"],
-                "Acc": biased_metrics["accuracy"],
-            }
-            for cls_name, cls_f1 in biased_metrics["per_class_f1"].items():
-                biased_log_metrics[f"F1_{cls_name}"] = cls_f1
-            logger.log_metrics(
-                "val_biased",
-                biased_log_metrics,
-                global_epoch,
-            )
-            logger.log_metrics("val_confusion_raw", {
+            logger.log_metrics("val_confusion", {
                 "Sunny_to_Cloudy_Rate": confusion_rates["sunny"],
                 "Rainy_to_Cloudy_Rate": confusion_rates["rainy"],
                 "Foggy_to_Cloudy_Rate": confusion_rates["foggy"],
@@ -679,9 +663,9 @@ class DistillationTrainer:
             logger.flush()
 
             # 保存最佳
-            raw_val_f1 = raw_metrics["f1_macro"]
-            if raw_val_f1 > best_raw_f1:
-                best_raw_f1 = raw_val_f1
+            val_f1 = val_metrics["f1_macro"]
+            if val_f1 > best_f1:
+                best_f1 = val_f1
                 best_student_state = {
                     name: value.detach().cpu().clone()
                     for name, value in unwrap_model(
@@ -694,7 +678,7 @@ class DistillationTrainer:
                 )
                 print(
                     "  Best distilled student saved! "
-                    f"Raw F1={best_raw_f1:.4f}"
+                    f"F1={best_f1:.4f}"
                 )
 
             # 完整训练周期备份
@@ -707,8 +691,8 @@ class DistillationTrainer:
                 "kind": "distill_training",
                 "completed_epoch": global_epoch,
                 "next_epoch_index": global_epoch,
-                "best_f1": best_raw_f1,
-                "best_metric": "val_raw_macro_f1",
+                "best_f1": best_f1,
+                "best_metric": "val_macro_f1",
                 "best_student_state": best_student_state,
                 "class_names": list(self.class_names),
                 "model_name": self.cfg["student_model"],
@@ -750,22 +734,15 @@ class DistillationTrainer:
 
     @torch.no_grad()
     def evaluate(self, loader):
-        """一次师生前向返回 raw/biased 指标与 raw 蒸馏损失。"""
+        """一次师生前向返回 raw 指标与 raw 蒸馏损失。"""
         self.teacher.eval()
         self.student.eval()
         self.proj_layers.eval()
-        logit_bias = build_logit_bias(
-            self.class_names,
-            self.cfg,
-            "student",
-            device=self.device,
-        )
         num_classes = len(self.class_names)
         raw_confusion = np.zeros(
             (num_classes, num_classes),
             dtype=np.float64,
         )
-        biased_confusion = np.zeros_like(raw_confusion)
         total_loss_sum = 0.0
         kd_loss_sum = 0.0
         feature_loss_sum = 0.0
@@ -819,23 +796,11 @@ class DistillationTrainer:
             total_samples += batch_size
 
             raw_preds = student_logits.argmax(dim=1).cpu().numpy()
-            biased_preds = (
-                student_logits - logit_bias.unsqueeze(0)
-            ).argmax(dim=1).cpu().numpy()
             labels_numpy = labels.numpy()
             np.add.at(raw_confusion, (labels_numpy, raw_preds), 1)
-            np.add.at(
-                biased_confusion,
-                (labels_numpy, biased_preds),
-                1,
-            )
 
         raw_metrics = metrics_from_confusion(
             raw_confusion,
-            self.class_names,
-        )
-        biased_metrics = metrics_from_confusion(
-            biased_confusion,
             self.class_names,
         )
         raw_metrics.update({
@@ -843,7 +808,4 @@ class DistillationTrainer:
             "kd_loss": kd_loss_sum / total_samples,
             "feature_loss": feature_loss_sum / total_samples,
         })
-        return {
-            "raw": raw_metrics,
-            "biased": biased_metrics,
-        }
+        return raw_metrics

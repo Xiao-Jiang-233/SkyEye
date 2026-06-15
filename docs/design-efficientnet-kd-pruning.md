@@ -117,7 +117,6 @@ weather_model.onnx → CPU 推理
 
 | 方案 | 实现 | 生效位置 |
 |------|------|----------|
-| A: Logit Adjustment | 教师/学生分别使用 `teacher_logit_bias` / `student_logit_bias` | evaluate() + eval_full + ONNX |
 | B: Cost-Sensitive Loss | 已关闭；消融无稳定收益 | 可选实验 |
 | C: Sunny Oversampling | Phase 2 对 sunny 做 2× 过采样 | Phase 2 数据加载 |
 | D: Per-Class Smoothing | 已关闭；避免与 MixUp 重复软化 | 可选实验 |
@@ -165,11 +164,9 @@ PyTorch B0 (.pth)
 | `focal_gamma` | 1.0 | 仅在重新启用 FocalLoss 时生效 |
 | `mixup_alpha` | 0.1 | 唯一软标签正则；消融实验最优 |
 | `per_class_label_smoothing` | `{}` | 当前关闭 |
-| `teacher_logit_bias` | `{}` | 独立 evaluation 无收益，当前关闭 |
-| `student_logit_bias` | `{}` | 默认关闭；蒸馏后仅在独立 evaluation 有收益时启用 |
 | `confusion_penalty_weight` | 0.0 | 当前关闭；避免与 sunny 过采样重复校正 |
 | `sam_rho` | 0.05 | 已移除，仅保留历史记录 |
-| `ema_decay` | 0.99993 | 半衰期约 1.8-2.1 epoch；按 EMA Raw Macro F1 选优 |
+| `ema_decay` | 0.99993 | 半衰期约 1.8-2.1 epoch；按 EMA Macro F1 选优 |
 | `dkd_temperature` | 4.0 | DKD 温度 |
 | `dkd_alpha` | 1.0 | TCKD 权重 |
 | `dkd_beta` | 8.0 | NCKD 权重 |

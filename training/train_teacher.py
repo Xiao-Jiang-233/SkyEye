@@ -35,7 +35,6 @@ from utils.checkpoint import (
     unwrap_model,
 )
 from utils.logger import TrainLogger
-from utils.logit_bias import build_logit_bias
 from utils.metrics import (
     confusion_rate as _confusion_rate,
     metrics_from_confusion as _metrics_from_confusion,
@@ -356,22 +355,14 @@ def _update_mixup_confusion(
 @torch.no_grad()
 def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
     """
-    对传入模型一次前向同时计算 raw 与 biased 验证指标。
+    对传入模型一次前向计算验证指标。
 
-    教师训练循环传入 EMA 权重；raw 指标用于选优，
-    biased 指标仅用于观察当前部署判定门槛效果。
+    教师训练循环传入 EMA 权重；raw 指标用于选优。
     """
     model.eval()
     num_classes = len(class_names)
     raw_confusion = np.zeros((num_classes, num_classes), dtype=np.float64)
-    biased_confusion = np.zeros_like(raw_confusion)
     eval_cfg = cfg or CONFIG
-    logit_bias = build_logit_bias(
-        class_names,
-        eval_cfg,
-        "teacher",
-        device=device,
-    )
     total_loss = 0.0
     total_samples = 0
 
@@ -389,24 +380,16 @@ def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
         total_samples += batch_size
 
         raw_preds = logits.argmax(dim=1).cpu().numpy()
-        biased_preds = (
-            logits - logit_bias.unsqueeze(0)
-        ).argmax(dim=1).cpu().numpy()
         labels_numpy = labels.numpy()
         np.add.at(raw_confusion, (labels_numpy, raw_preds), 1)
-        np.add.at(biased_confusion, (labels_numpy, biased_preds), 1)
 
     raw_metrics = _metrics_from_confusion(raw_confusion, class_names)
-    biased_metrics = _metrics_from_confusion(biased_confusion, class_names)
     raw_metrics["objective_loss"] = (
         total_loss / total_samples
         if criterion is not None and total_samples > 0
         else None
     )
-    return {
-        "raw": raw_metrics,
-        "biased": biased_metrics,
-    }
+    return raw_metrics
 
 
 # ============================================================
@@ -531,7 +514,7 @@ def _save_training_backup(
         "next_epoch_index": completed_epoch,
         "phase": phase,
         "best_f1": best_f1,
-        "best_metric": "val_ema_raw_macro_f1",
+        "best_metric": "val_ema_macro_f1",
         "best_model_state": best_model_state,
         "class_names": list(class_names),
         "model_name": cfg["teacher_model"],
@@ -581,7 +564,7 @@ def _save_best_state(state, paths, best_f1):
     for path in paths:
         atomic_torch_save(state, path)
     print(
-        f"  ✓ Best EMA Raw F1={best_f1:.4f} -> "
+        f"  ✓ Best EMA F1={best_f1:.4f} -> "
         + ", ".join(os.path.basename(path) for path in paths)
     )
 
@@ -730,7 +713,7 @@ def train_teacher(resume_path=None):
             )
         if backup.get("num_classes") != cfg["num_classes"]:
             raise RuntimeError("训练周期备份类别数与当前配置不一致")
-        if backup.get("best_metric") != "val_ema_raw_macro_f1":
+        if backup.get("best_metric") != "val_ema_macro_f1":
             raise RuntimeError("训练周期备份的最佳指标口径与当前代码不一致")
         if (
             backup.get("phase1_epochs") != p1_epochs
@@ -868,7 +851,7 @@ def train_teacher(resume_path=None):
     for epoch in range(start_epoch, total):
         # Phase 切换：训练后 40% 进入 Phase 2。
         if epoch == p1_epochs and current_phase == "P1":
-            print(f"\nPhase 1 done. Best EMA Raw F1: {best_f1:.4f}")
+            print(f"\nPhase 1 done. Best EMA F1: {best_f1:.4f}")
             print(f"\n{'='*60}")
             print(f"  Phase 2: Sunny Oversampling + Configured Classification Loss")
             print(f"{'='*60}")
@@ -989,19 +972,17 @@ def train_teacher(resume_path=None):
             ema.restore(teacher)
 
         avg_loss = train_loss / len(train_loader)
-        ema_raw_metrics = ema_val_metrics["raw"]
-        ema_biased_metrics = ema_val_metrics["biased"]
-        cloudy_precision = ema_raw_metrics["per_class_precision"].get(
+        cloudy_precision = ema_val_metrics["per_class_precision"].get(
             "cloudy",
             0.0,
         )
-        cloudy_recall = ema_raw_metrics["per_class_recall"].get(
+        cloudy_recall = ema_val_metrics["per_class_recall"].get(
             "cloudy",
             0.0,
         )
         confusion_rates = {
             source_name: _confusion_rate(
-                ema_raw_metrics,
+                ema_val_metrics,
                 source_name,
                 "cloudy",
                 class_names,
@@ -1017,14 +998,14 @@ def train_teacher(resume_path=None):
             f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
         )
         print(
-            f"  Val EMA: Loss={ema_raw_metrics['objective_loss']:.4f} | "
-            f"F1={ema_raw_metrics['f1_macro']:.4f} | "
-            f"Acc={ema_raw_metrics['accuracy']:.2f}%"
+            f"  Val EMA: Loss={ema_val_metrics['objective_loss']:.4f} | "
+            f"F1={ema_val_metrics['f1_macro']:.4f} | "
+            f"Acc={ema_val_metrics['accuracy']:.2f}%"
         )
         print(
             f"  Cloudy EMA: P={cloudy_precision:.4f} | "
             f"R={cloudy_recall:.4f} | "
-            f"F1={ema_raw_metrics['per_class_f1'].get('cloudy', 0.0):.4f} | "
+            f"F1={ema_val_metrics['per_class_f1'].get('cloudy', 0.0):.4f} | "
             f"->cloudy sunny={confusion_rates['sunny']:.2%}, "
             f"rainy={confusion_rates['rainy']:.2%}, "
             f"foggy={confusion_rates['foggy']:.2%}"
@@ -1041,27 +1022,22 @@ def train_teacher(resume_path=None):
         }, epoch_label)
 
         ema_log_metrics = {
-            "Objective_Loss": ema_raw_metrics["objective_loss"],
-            "F1_Macro": ema_raw_metrics["f1_macro"],
-            "Acc": ema_raw_metrics["accuracy"],
+            "Objective_Loss": ema_val_metrics["objective_loss"],
+            "F1_Macro": ema_val_metrics["f1_macro"],
+            "Acc": ema_val_metrics["accuracy"],
         }
-        for cls_name, cls_f1 in ema_raw_metrics["per_class_f1"].items():
+        for cls_name, cls_f1 in ema_val_metrics["per_class_f1"].items():
             ema_log_metrics[f"F1_{cls_name}"] = cls_f1
-        logger.log_metrics("val_ema_raw", ema_log_metrics, epoch_label)
+        logger.log_metrics("val_ema", ema_log_metrics, epoch_label)
 
-        logger.log_metrics("val_ema_biased", {
-            "F1_Macro": ema_biased_metrics["f1_macro"],
-            "Acc": ema_biased_metrics["accuracy"],
-        }, epoch_label)
-
-        logger.log_metrics("val_confusion_raw", {
+        logger.log_metrics("val_confusion", {
             "Sunny_to_Cloudy_Rate": confusion_rates["sunny"],
             "Rainy_to_Cloudy_Rate": confusion_rates["rainy"],
             "Foggy_to_Cloudy_Rate": confusion_rates["foggy"],
         }, epoch_label)
         logger.flush()
 
-        ema_val_f1 = ema_raw_metrics["f1_macro"]
+        ema_val_f1 = ema_val_metrics["f1_macro"]
         if ema_val_f1 > best_f1:
             best_f1 = ema_val_f1
             phase_best = phase2_best if is_p2 else phase1_best
@@ -1096,7 +1072,7 @@ def train_teacher(resume_path=None):
 
     _unwrap(teacher).load_state_dict(best_model_state)
     print(f"\n{'='*60}")
-    print(f"✓ 教师训练完成 - Best EMA Raw F1: {best_f1:.4f}")
+    print(f"✓ 教师训练完成 - Best EMA F1: {best_f1:.4f}")
     print(f"{'='*60}")
     return teacher
 

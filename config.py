@@ -110,8 +110,6 @@ CONFIG = {
     "teacher_crop_pct": 1.0,
     "student_crop_pct": 0.95,
     "val_split": 0.15,             # 验证集比例
-    "bias_calibration_fraction": 0.5,  # holdout 内用于 bias 搜索的比例
-    "bias_split_seed": 43,         # bias calibration/evaluation 二次分层种子
 
     # ---- 教师模型 ----
     "teacher_model": "convnext_small.fb_in22k_ft_in1k_384",
@@ -161,14 +159,6 @@ CONFIG = {
     "focal_gamma": 1.0,           # 仅在重新启用 FocalLoss 时生效
     "mixup_alpha": 0.1,            # 消融实验最优；降低不自然天气混合，0.0=关闭
     "ema_decay": 0.99993,          # 半衰期约 1.8-2.1 epoch
-
-    # ---- Logit Adjustment（方案 A）----
-    # bias > 0 → 更难被判为该类；bias < 0 → 更容易被判为该类
-    # 教师 bias 由 scripts/search_bias.py 在 calibration 子集搜索、evaluation 独立验证。
-    # 当前教师 bias 在独立 evaluation 上无收益，保持关闭。
-    # 学生默认同样关闭；蒸馏完成后须独立搜索，且仅在 evaluation 有收益时启用。
-    "teacher_logit_bias": {},
-    "student_logit_bias": {},
 
     # ---- Cost-Sensitive Loss（方案 B）----
     # 对 cloudy 收容的混淆方向施加额外惩罚（sunny/rainy/foggy → cloudy）

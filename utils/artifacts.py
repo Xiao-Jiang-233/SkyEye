@@ -5,8 +5,6 @@ import json
 import os
 import tempfile
 
-from utils.logit_bias import get_logit_bias_config
-
 ONNX_MANIFEST_VERSION = 2
 
 
@@ -33,7 +31,6 @@ def deployment_config(cfg):
         "class_names": list(cfg["active_class_names"]),
         "img_size": cfg["student_img_size"],
         "crop_pct": cfg["student_crop_pct"],
-        "student_logit_bias": get_logit_bias_config(cfg, "student"),
     }
 
 
@@ -93,7 +90,7 @@ def validate_deployment_artifact(cfg, artifact_path, artifact_key):
     if manifest.get("schema_version") != ONNX_MANIFEST_VERSION:
         reasons.append("manifest 版本不受支持")
     if manifest.get("deployment") != deployment_config(cfg):
-        reasons.append("架构/类别/输入尺寸/student bias 与当前配置不一致")
+        reasons.append("架构/类别/输入尺寸与当前配置不一致")
 
     artifact = manifest.get("artifacts", {}).get(artifact_key)
     if artifact is None:

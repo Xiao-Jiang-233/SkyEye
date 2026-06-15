@@ -32,8 +32,7 @@ dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练
 | 路径                     | 用途                                                                           |
 | ------------------------ | ------------------------------------------------------------------------------ |
 | `main.ipynb`             | Jupyter Notebook 入口，按阶段调用各 .py 模块                                   |
-| `scripts/eval_full.py`   | 模型评估脚本（bias 默认独立 evaluation；raw 默认完整 holdout）                 |
-| `scripts/search_bias.py` | Logit bias 网格搜索脚本（预计算 logits，秒级完成）                             |
+| `scripts/eval_full.py`   | 模型评估脚本（默认完整 holdout evaluation）                                    |
 | `datasets/`              | 导入的数据集，**只读**，通过 `prepare_data()` 复制到可写目录                   |
 | `results/`               | 训练结果和模型检查点存放处                                                     |
 | `results/checkpoints/`   | 完整训练周期备份（默认保留最近 3 个，可用于中断续训）                           |
@@ -131,17 +130,11 @@ pip install -r requirements.txt
 # 单张图片推理
 python -m inference.infer <image_path>
 
-# 已校准 bias 的独立 evaluation 评估
+# 完整 holdout val 15% 评估
 python scripts/eval_full.py
-
-# 原始模型完整 holdout val 15% 评估
-python scripts/eval_full.py --bias-profile none
 
 # 全量 60k 评估（含训练样本，仅调试）
 python scripts/eval_full.py --full
-
-# Logit bias 网格搜索（无需重新训练）
-python scripts/search_bias.py
 
 # TensorBoard 可视化
 tensorboard --logdir results/tb_results/
@@ -175,8 +168,8 @@ tensorboard --logdir results/tb_results/
 - **SAM 对该任务无效**：SAM rho=0.05 导致 Macro F1 从 0.8931 跌到 0.8744，sunny recall 和 cloudy precision 双降，训练时间翻倍。已移除
 - **cloudy↔sunny 是最大混淆对**：sunny→cloudy 1350（13.5%），rainy→cloudy 1248（12.5%），foggy→cloudy 1231（12.3%）。cloudy 精度仅 0.6877，是核心瓶颈
 - **thundery/snowy 几乎完美**：F1 > 0.96，特征鲜明
-- **教师训练指标口径**：训练侧记录 `MixUp Weighted F1`；每轮仅验证 EMA，并按 EMA Raw Macro F1 选择最佳 checkpoint
-- **蒸馏训练指标口径**：训练侧记录增强样本上的 `Augmented F1`；验证侧同时记录 Raw/Biased 指标与 Objective/KD/Feature loss，最佳学生只按 `Val Raw Macro F1` 选择
+- **教师训练指标口径**：训练侧记录 `MixUp Weighted F1`；每轮仅验证 EMA，并按 EMA Macro F1 选择最佳 checkpoint
+- **蒸馏训练指标口径**：训练侧记录增强样本上的 `Augmented F1`；验证侧记录 Objective/KD/Feature loss，最佳学生按 `Val Macro F1` 选择
 
 ## 注意事项
 
@@ -192,10 +185,9 @@ tensorboard --logdir results/tb_results/
 - **Windows**：全量评估时设置 `num_workers=0`，避免 60k 图 DataLoader 共享内存耗尽
 - BF16 autocast 用于训练（RTX 5070 原生支持，无需 GradScaler）
 - TensorBoard 仅使用 SCALARS 标签页（loss/F1/Acc/per-class F1），无 GRAPHS/PROFILE/HISTOGRAMS
-- 教师/学生门槛分别使用 `teacher_logit_bias` / `student_logit_bias`；必须在各自模型上独立搜索，不能复用。新版搜索将 holdout 再分为 calibration/evaluation
 - 训练周期备份格式为 v2，内嵌最佳权重、完整 EMA（含 BN buffers）、DataLoader 状态和 TensorBoard run id；旧版备份不兼容
-- ONNX 自动加载前必须通过 manifest 校验（checkpoint 哈希、类别、架构、输入尺寸、student bias）
-- `active_class_names` = `class_names` - `skip_classes`，推理/ONNX/bias 构建必须用此而非 `class_names`（否则维度错位）
+- ONNX 自动加载前必须通过 manifest 校验（checkpoint 哈希、类别、架构、输入尺寸）
+- `active_class_names` = `class_names` - `skip_classes`，推理/ONNX 构建必须用此而非 `class_names`（否则维度错位）
 - 教师模型最终保存到 `results/teacher_best.pth`（Phase 依赖文件在 `results/checkpoints/teacher/`）
 - **Windows**：PowerShell 命令（`Test-Path`、`Remove-Item` 等）需用 `PowerShell` 工具，不要通过 `Bash` 执行
 - **NotebookEdit**：`git checkout`/`git stash` 后需先重新 `Read` notebook，否则会报 "modified since read" 错误

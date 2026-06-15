@@ -50,8 +50,7 @@ Teacher/Student 统一使用 `AdaptiveAvgPool → Dropout(0.2) → Linear` 分�
 SkyEye/
 ├── main.ipynb                     # Jupyter Notebook 入口，按顺序执行训练管线
 ├── scripts/
-│   ├── eval_full.py               # 模型评估（bias 独立 evaluation / raw holdout）
-│   └── search_bias.py             # Logit bias 网格搜索
+│   ├── eval_full.py               # 模型评估（raw holdout）
 ├── config.py                      # 超参数统一管理 + HF 镜像配置
 ├── data/
 │   ├── augmentations.py           # Train/Val 增强策略 (RandAugment)
