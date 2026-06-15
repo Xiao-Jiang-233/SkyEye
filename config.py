@@ -63,15 +63,6 @@ def _detect_amp():
 _AMP = _detect_amp()
 
 
-def _auto_batch_size():
-    """自适应 batch_size：≤8GB → 1.5×VRAM(GB)，>8GB → 2×VRAM(GB)"""
-    if not torch.cuda.is_available():
-        return 4  # CPU fallback
-    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-    ratio = 1.5 if vram_gb <= 10 else 2.0
-    return max(4, min(int(vram_gb * ratio), 96))
-
-
 CONFIG = {
     # ---- 数据 ----
     # 多数据集自动处理：
@@ -112,29 +103,40 @@ CONFIG = {
     "class_names": sorted(["cloudy", "foggy", "rainy", "snowy", "sunny", "thundery", "other"]),
     "skip_classes": ["other"],
     # active_class_names = class_names - skip_classes，模型实际输出的类别（推理/偏差必须用这个）
-    "img_size": 380,               # EfficientNet-B4 原生分辨率
-    "batch_size": _auto_batch_size(),  # 自适应：≈1GB/样本 @ B4@380
+    "teacher_img_size": 384,
+    "student_img_size": 256,
+    "teacher_batch_size": 11,
+    "kd_batch_size": 8,
+    "teacher_crop_pct": 1.0,
+    "student_crop_pct": 0.95,
     "val_split": 0.15,             # 验证集比例
     "bias_calibration_fraction": 0.5,  # holdout 内用于 bias 搜索的比例
     "bias_split_seed": 43,         # bias calibration/evaluation 二次分层种子
 
     # ---- 教师模型 ----
-    "teacher_model": "efficientnet_b4",  # timm 模型名
+    "teacher_model": "convnext_small.fb_in22k_ft_in1k_384",
     "teacher_pretrained": True,
-    "teacher_epochs": 15,            # 全流程总轮数（P1: 9 + P2: 6）
-    "teacher_phase1_epochs": 9,     # Phase 1: 标准采样 + MixUp
-    "teacher_phase2_epochs": 6,     # Phase 2: DRW 过采样 + MixUp
-    "teacher_lr": 5e-5,  # 380 原生分辨率下微调，保守 LR 保护预训练特征
-    "teacher_weight_decay": 1e-4,
-    "warmup_epochs": 2,             # 学习率 warmup 轮数（LinearLR 0.1→1.0）
+    "teacher_epochs": 20,           # 全流程总轮数（P1: 12 + P2: 8）
+    "teacher_phase1_epochs": 12,    # 前 60%：标准采样，学习通用表征
+    "teacher_phase2_epochs": 8,     # 后 40%：sunny 过采样，校准决策边界
+    "teacher_lr": 3e-5,
+    "teacher_head_lr": 3e-4,
+    "teacher_weight_decay": 2e-2,
+    "teacher_warmup_epochs": 2,     # Teacher LR warmup，占总轮数 10%
 
     # ---- 知识蒸馏 ----
-    "student_model": "efficientnet_b0",  # timm 模型名
-    "kd_temperature": 4.0,               # 蒸馏温度 T
-    "kd_alpha": 0.7,                     # 软标签损失权重
+    "student_model": "mobilenetv4_conv_medium.e500_r256_in1k",
+    "dkd_temperature": 4.0,
+    "dkd_alpha": 1.0,                    # Target Class KD 权重
+    "dkd_beta": 8.0,                     # Non-Target Class KD 权重
+    "dkd_weight": 1.0,
+    "dkd_ce_weight": 1.0,
+    "dkd_warmup_epochs": 4,         # DKD 权重 0.25→0.5→0.75→1.0
     "kd_feature_weight": 0.1,            # 中间层特征损失权重
-    "kd_epochs": 15,                     # 知识蒸馏轮数
-    "kd_lr": 1e-3,
+    "kd_feature_reductions": [8, 16, 32],
+    "kd_epochs": 20,
+    "kd_lr": 3e-4,
+    "kd_lr_warmup_epochs": 2,       # Student LR warmup，占总轮数 10%
 
 
     # ---- 通用 ----
@@ -158,7 +160,7 @@ CONFIG = {
     "use_focal_loss": False,      # 六类均衡且存在标签冲突，避免放大难例/噪声
     "focal_gamma": 1.0,           # 仅在重新启用 FocalLoss 时生效
     "mixup_alpha": 0.1,            # 消融实验最优；降低不自然天气混合，0.0=关闭
-    "ema_decay": 0.9999,           # 半衰期约 1.3-1.5 epoch，适配短周期微调
+    "ema_decay": 0.99993,          # 半衰期约 1.8-2.1 epoch
 
     # ---- Logit Adjustment（方案 A）----
     # bias > 0 → 更难被判为该类；bias < 0 → 更容易被判为该类
@@ -174,8 +176,10 @@ CONFIG = {
 
     # ---- 推理 ----
     "inference_device": "cpu",           # 比赛评测用 CPU 推理
-    "use_int8_quantization": True,       # CPU 推理时启用 INT8 量化加速
-    "inference_batch_size": 16,          # ONNX 动态 batch 推理批大小
+    "use_int8_quantization": False,      # 动态 INT8 对卷积模型实测严重减速
+    "inference_batch_size": 4,
+    "ort_intra_op_num_threads": 4,
+    "ort_inter_op_num_threads": 1,
 
     # ---- 路径 ----
     "teacher_ckpt_dir": "results/checkpoints/teacher",
