@@ -21,6 +21,10 @@ import torch
 # GPU 性能优化
 if torch.cuda.is_available():
     torch.backends.cudnn.benchmark = True
+    # TF32 tensor core: Blackwell (RTX 5070) 原生支持，训练免费加速 +15-30%
+    torch.set_float32_matmul_precision('high')
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 
 
 # ---- 自适应硬件检测 ----
@@ -149,16 +153,12 @@ CONFIG = {
     "teacher_resume_backup": None,  # e.g. results/checkpoints/teacher/teacher_backup_epoch_08.pth
     "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
     "scheduler": "cosine",        # cosine / plateau
-    "label_smoothing": 0.0,  # 关闭：FocalLoss 自带 max-entropy 正则化 (NeurIPS 2020)
-    # 且 LS 与 FL 梯度机制冲突 (NeurIPS 2021) + LS 教师损害 KD 软标签 (Müller, NeurIPS 2019)
-    # Per-class label smoothing（方案 D）：对易混淆类用更高平滑值
-    "per_class_label_smoothing": {
-        "sunny": 0.1, "cloudy": 0.1,
-    },
-    "use_focal_loss": True,       # 处理类别不平衡
-    "focal_gamma": 1.0,            # 降为 1，让困难样本（cloudy）拿到梯度
-    "mixup_alpha": 0.2,            # MixUp 混合强度 (Zhang et al., ICLR 2018)；0.0=关闭
-    "ema_decay": 0.99997,          # EMA 衰减，平滑窗口 ~33k steps ≈ 7 epochs
+    "label_smoothing": 0.0,      # MixUp 已提供软标签正则，避免重复平滑
+    "per_class_label_smoothing": {},  # 关闭：冲突标签上会进一步模糊类别边界
+    "use_focal_loss": False,      # 六类均衡且存在标签冲突，避免放大难例/噪声
+    "focal_gamma": 1.0,           # 仅在重新启用 FocalLoss 时生效
+    "mixup_alpha": 0.1,            # 消融实验最优；降低不自然天气混合，0.0=关闭
+    "ema_decay": 0.9999,           # 半衰期约 1.3-1.5 epoch，适配短周期微调
 
     # ---- Logit Adjustment（方案 A）----
     # bias > 0 → 更难被判为该类；bias < 0 → 更容易被判为该类
@@ -170,7 +170,7 @@ CONFIG = {
 
     # ---- Cost-Sensitive Loss（方案 B）----
     # 对 cloudy 收容的混淆方向施加额外惩罚（sunny/rainy/foggy → cloudy）
-    "confusion_penalty_weight": 0.3,
+    "confusion_penalty_weight": 0.0,  # 消融无稳定收益；避免与 sunny 过采样重复校正
 
     # ---- 推理 ----
     "inference_device": "cpu",           # 比赛评测用 CPU 推理

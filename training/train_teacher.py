@@ -3,9 +3,9 @@
 教师模型训练脚本
 
 优化策略：
-  ① Phase 2 sunny 过采样 2×（data/dataset.py）
-  ② FocalLoss γ=1.0 —— 让困难样本拿到梯度
-  ③ EMA 权重指数滑动平均 decay=0.99997（几乎免费）
+  ① CrossEntropy + MixUp α=0.1，避免重复软标签正则
+  ② Phase 2 sunny 过采样 2×（data/dataset.py）
+  ③ EMA decay=0.9999；每轮仅验证 EMA 并据此选择 checkpoint
   ④ BF16 autocast + 梯度裁剪（无需 GradScaler，RTX 5070 原生支持）
 
 输出：results/teacher_best.pth
@@ -45,7 +45,7 @@ from utils.metrics import (
 # ============================================================
 # MixUp 数据增强 (Zhang et al., ICLR 2018)
 # ============================================================
-def mixup_data(x, y, alpha=0.2):
+def mixup_data(x, y, alpha=0.1):
     """
     MixUp: x̃ = λ·xᵢ + (1-λ)·xⱼ, ỹ = λ·yᵢ + (1-λ)·yⱼ
 
@@ -91,7 +91,14 @@ class FocalLoss(nn.Module):
         class_names: list — 类名列表（per-class smoothing 时需要）
     """
 
-    def __init__(self, alpha=None, gamma=1.0, label_smoothing=0.0, reduction='mean', class_names=None):
+    def __init__(
+        self,
+        alpha=None,
+        gamma=1.0,
+        label_smoothing: float | dict = 0.0,
+        reduction='mean',
+        class_names=None,
+    ):
         super().__init__()
         self.alpha = alpha
         self.gamma = gamma
@@ -168,6 +175,77 @@ class ConfusionPenaltyLoss(nn.Module):
         return base_loss
 
 
+def _create_classification_criterion(
+    cfg,
+    class_counts,
+    class_names,
+    device,
+    include_confusion_penalty=False,
+):
+    """按配置创建教师分类损失，避免各阶段策略漂移。"""
+    smoothing = (
+        cfg.get("per_class_label_smoothing", {})
+        or cfg.get("label_smoothing", 0.0)
+    )
+
+    if cfg.get("use_focal_loss", False):
+        base_criterion = FocalLoss(
+            alpha=compute_class_weights(class_counts),
+            gamma=cfg.get("focal_gamma", 1.0),
+            label_smoothing=smoothing,
+            class_names=class_names,
+        ).to(device)
+        loss_name = f"FocalLoss(gamma={cfg.get('focal_gamma', 1.0)})"
+    elif isinstance(smoothing, dict) and any(
+        float(value) > 0 for value in smoothing.values()
+    ):
+        # gamma=0 时 FocalLoss 退化为支持 per-class smoothing 的交叉熵。
+        base_criterion = FocalLoss(
+            alpha=None,
+            gamma=0.0,
+            label_smoothing=smoothing,
+            class_names=class_names,
+        ).to(device)
+        loss_name = "PerClassSmoothedCrossEntropy"
+    else:
+        global_smoothing = 0.0 if isinstance(smoothing, dict) else float(smoothing)
+        base_criterion = nn.CrossEntropyLoss(
+            label_smoothing=global_smoothing,
+        ).to(device)
+        loss_name = f"CrossEntropy(label_smoothing={global_smoothing})"
+
+    penalty_weight = (
+        float(cfg.get("confusion_penalty_weight", 0.0))
+        if include_confusion_penalty
+        else 0.0
+    )
+    if penalty_weight <= 0:
+        print(f"Classification loss: {loss_name}")
+        return base_criterion
+
+    num_classes = len(class_names)
+    penalty_matrix = torch.zeros(num_classes, num_classes)
+    cloudy_idx = class_names.index("cloudy") if "cloudy" in class_names else None
+    penalties = []
+    if cloudy_idx is not None:
+        for source_name in ("sunny", "rainy", "foggy"):
+            if source_name in class_names:
+                source_idx = class_names.index(source_name)
+                penalty_matrix[source_idx, cloudy_idx] = 1.0
+                penalties.append(f"{source_name}->{class_names[cloudy_idx]}")
+
+    print(
+        f"Classification loss: {loss_name} + ConfusionPenalty("
+        f"{', '.join(penalties)}, lambda={penalty_weight})"
+    )
+    return ConfusionPenaltyLoss(
+        base_criterion,
+        penalty_matrix,
+        penalty_weight=penalty_weight,
+        class_names=class_names,
+    ).to(device)
+
+
 # ============================================================
 # EMA (Exponential Moving Average)
 # ============================================================
@@ -179,10 +257,10 @@ class EMA:
 
     Args:
         model: nn.Module
-        decay: float — 衰减率（默认 0.99997，平滑窗口 ~33k steps ≈ 7 epochs）
+        decay: float — 衰减率（当前默认 0.9999，半衰期约 1.3-1.5 epoch）
 
     Usage:
-        ema = EMA(model, decay=0.999)
+        ema = EMA(model, decay=0.9999)
         # 每步训练后
         ema.update(model)
         # 验证前
@@ -191,7 +269,7 @@ class EMA:
         ema.restore(model)
     """
 
-    def __init__(self, model, decay=0.999):
+    def __init__(self, model, decay=0.9999):
         self.decay = decay
         self.shadow = {}
         self._backup = {}
@@ -278,18 +356,19 @@ def _update_mixup_confusion(
 @torch.no_grad()
 def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
     """
-    使用 EMA 模型一次前向同时计算 raw 与 biased 验证指标。
+    对传入模型一次前向同时计算 raw 与 biased 验证指标。
 
-    raw 指标用于衡量模型本身并选择最佳 checkpoint；
+    教师训练循环传入 EMA 权重；raw 指标用于选优，
     biased 指标仅用于观察当前部署判定门槛效果。
     """
     model.eval()
     num_classes = len(class_names)
     raw_confusion = np.zeros((num_classes, num_classes), dtype=np.float64)
     biased_confusion = np.zeros_like(raw_confusion)
+    eval_cfg = cfg or CONFIG
     logit_bias = build_logit_bias(
         class_names,
-        cfg or CONFIG,
+        eval_cfg,
         "teacher",
         device=device,
     )
@@ -299,7 +378,7 @@ def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
     for images, labels in loader:
         images = images.to(device)
         # channels_last (NHWC): 与训练时保持一致的 tensor core 路径
-        if cfg.get("use_channels_last") and device.type == "cuda":
+        if eval_cfg.get("use_channels_last") and device.type == "cuda":
             images = images.to(memory_format=torch.channels_last)
         labels_device = labels.to(device)
         logits = model(images)
@@ -349,6 +428,7 @@ def _teacher_resume_config(cfg):
         "teacher_weight_decay",
         "warmup_epochs",
         "mixup_alpha",
+        "use_focal_loss",
         "focal_gamma",
         "label_smoothing",
         "per_class_label_smoothing",
@@ -442,7 +522,7 @@ def _capture_ema_model_state(model, ema):
 
 
 def _save_best_state(state, paths, best_f1):
-    """原子保存已捕获的最佳 EMA state_dict。"""
+    """原子保存已捕获的最佳 EMA 权重。"""
     for path in paths:
         atomic_torch_save(state, path)
     print(
@@ -491,46 +571,13 @@ def _create_phase2_components(cfg, device, teacher):
         sunny_oversample=True,
     )
 
-    alpha = compute_class_weights(class_counts)
-    smoothing = (
-        cfg.get("per_class_label_smoothing", {})
-        or cfg.get("label_smoothing", 0.0)
+    criterion = _create_classification_criterion(
+        cfg,
+        class_counts,
+        class_names,
+        device,
+        include_confusion_penalty=True,
     )
-    base_criterion = FocalLoss(
-        alpha=alpha,
-        gamma=cfg["focal_gamma"],
-        label_smoothing=smoothing,
-        class_names=class_names,
-    )
-
-    num_classes = len(class_names)
-    penalty_matrix = torch.zeros(num_classes, num_classes)
-    if cfg.get("confusion_penalty_weight", 0) > 0:
-        cloudy_idx = (
-            class_names.index("cloudy")
-            if "cloudy" in class_names
-            else None
-        )
-        if cloudy_idx is not None:
-            penalties = []
-            for source_name in ["sunny", "rainy", "foggy"]:
-                if source_name in class_names:
-                    source_idx = class_names.index(source_name)
-                    penalty_matrix[source_idx, cloudy_idx] = 1.0
-                    penalties.append(
-                        f"{source_name}({source_idx})->cloudy({cloudy_idx})"
-                    )
-            print(
-                f"Confusion penalty: {', '.join(penalties)}, "
-                f"lambda={cfg['confusion_penalty_weight']}"
-            )
-
-    criterion = ConfusionPenaltyLoss(
-        base_criterion,
-        penalty_matrix,
-        penalty_weight=cfg.get("confusion_penalty_weight", 0),
-        class_names=class_names,
-    ).to(device)
 
     phase2_lr = cfg["teacher_lr"] * 0.5
     optimizer = optim.AdamW(
@@ -542,7 +589,7 @@ def _create_phase2_components(cfg, device, teacher):
         optimizer,
         T_max=cfg["teacher_phase2_epochs"],
     )
-    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.999))
+    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.9999))
     return (
         train_loader,
         val_loader,
@@ -591,8 +638,8 @@ def train_teacher(resume_path=None):
     """
     训练教师模型全流程：
 
-    Phase 1 (0-8):  标准采样 + FocalLoss + per-class smoothing + warmup
-    Phase 2 (9-14): DRW 过采样 + ConfusionPenaltyLoss + 低 LR
+    Phase 1 (0-8):  标准采样 + CrossEntropy + MixUp + warmup
+    Phase 2 (9-14): sunny 过采样 + CrossEntropy + MixUp + 低 LR
     """
     cfg = CONFIG
     device = torch.device(cfg["device"])
@@ -600,7 +647,7 @@ def train_teacher(resume_path=None):
     p1_epochs = cfg["teacher_phase1_epochs"]
     p2_epochs = cfg["teacher_phase2_epochs"]
     total = p1_epochs + p2_epochs
-    mixup_alpha = cfg.get("mixup_alpha", 0.2)
+    mixup_alpha = cfg.get("mixup_alpha", 0.1)
     best_f1 = 0.0
     best_model_state = None
     start_epoch = 0
@@ -650,11 +697,13 @@ def train_teacher(resume_path=None):
         pretrained=(backup is None and cfg["teacher_pretrained"]),
     )
 
-    alpha = compute_class_weights(class_counts)
-    smoothing = cfg.get("per_class_label_smoothing", {}) or cfg.get("label_smoothing", 0.0)
-    base_criterion = FocalLoss(alpha=alpha, gamma=cfg["focal_gamma"],
-                               label_smoothing=smoothing, class_names=class_names)
-    criterion = base_criterion  # Phase 1: 直接用 FocalLoss
+    criterion = _create_classification_criterion(
+        cfg,
+        class_counts,
+        class_names,
+        device,
+        include_confusion_penalty=False,
+    )
 
     optimizer = optim.AdamW(teacher.parameters(), lr=cfg["teacher_lr"],
                             weight_decay=cfg["teacher_weight_decay"])
@@ -663,7 +712,7 @@ def train_teacher(resume_path=None):
     cosine = CosineAnnealingLR(optimizer, T_max=p1_epochs - warmup_ep)
     scheduler = SequentialLR(optimizer, schedulers=[warmup, cosine], milestones=[warmup_ep])
 
-    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.999))
+    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.9999))
 
     if backup is not None:
         current_phase = backup["phase"]
@@ -706,7 +755,7 @@ def train_teacher(resume_path=None):
         print(
             f"已恢复教师训练周期备份: {resume_path} "
             f"(phase={current_phase}, next_epoch={start_epoch + 1}, "
-            f"best_f1={best_f1:.4f})"
+            f"best_ema_f1={best_f1:.4f})"
         )
 
     logger = TrainLogger(
@@ -734,11 +783,11 @@ def train_teacher(resume_path=None):
         if epoch == p1_epochs and current_phase == "P1":
             print(f"\nPhase 1 done. Best EMA Raw F1: {best_f1:.4f}")
             print(f"\n{'='*60}")
-            print(f"  Phase 2: DRW Oversampling + ConfusionPenaltyLoss")
+            print(f"  Phase 2: Sunny Oversampling + Configured Classification Loss")
             print(f"{'='*60}")
 
             if best_model_state is None:
-                raise RuntimeError("P1 结束时没有可用的最佳 EMA 权重")
+                raise RuntimeError("P1 结束时没有可用的最佳模型权重")
             _unwrap(teacher).load_state_dict(best_model_state)
 
             (
@@ -836,7 +885,7 @@ def train_teacher(resume_path=None):
 
         ema.apply_shadow(teacher)
         try:
-            val_metrics = evaluate(
+            ema_val_metrics = evaluate(
                 teacher,
                 val_loader,
                 device,
@@ -848,19 +897,19 @@ def train_teacher(resume_path=None):
             ema.restore(teacher)
 
         avg_loss = train_loss / len(train_loader)
-        raw_metrics = val_metrics["raw"]
-        biased_metrics = val_metrics["biased"]
-        cloudy_precision = raw_metrics["per_class_precision"].get(
+        ema_raw_metrics = ema_val_metrics["raw"]
+        ema_biased_metrics = ema_val_metrics["biased"]
+        cloudy_precision = ema_raw_metrics["per_class_precision"].get(
             "cloudy",
             0.0,
         )
-        cloudy_recall = raw_metrics["per_class_recall"].get(
+        cloudy_recall = ema_raw_metrics["per_class_recall"].get(
             "cloudy",
             0.0,
         )
         confusion_rates = {
             source_name: _confusion_rate(
-                raw_metrics,
+                ema_raw_metrics,
                 source_name,
                 "cloudy",
                 class_names,
@@ -876,16 +925,14 @@ def train_teacher(resume_path=None):
             f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
         )
         print(
-            f"  Val EMA Raw: Loss={raw_metrics['objective_loss']:.4f} | "
-            f"F1={raw_metrics['f1_macro']:.4f} | "
-            f"Acc={raw_metrics['accuracy']:.2f}% | "
-            f"Biased F1={biased_metrics['f1_macro']:.4f} | "
-            f"Acc={biased_metrics['accuracy']:.2f}%"
+            f"  Val EMA: Loss={ema_raw_metrics['objective_loss']:.4f} | "
+            f"F1={ema_raw_metrics['f1_macro']:.4f} | "
+            f"Acc={ema_raw_metrics['accuracy']:.2f}%"
         )
         print(
-            f"  Cloudy Raw: P={cloudy_precision:.4f} | "
+            f"  Cloudy EMA: P={cloudy_precision:.4f} | "
             f"R={cloudy_recall:.4f} | "
-            f"F1={raw_metrics['per_class_f1'].get('cloudy', 0.0):.4f} | "
+            f"F1={ema_raw_metrics['per_class_f1'].get('cloudy', 0.0):.4f} | "
             f"->cloudy sunny={confusion_rates['sunny']:.2%}, "
             f"rainy={confusion_rates['rainy']:.2%}, "
             f"foggy={confusion_rates['foggy']:.2%}"
@@ -899,24 +946,19 @@ def train_teacher(resume_path=None):
             "Grad_Norm_Max": grad_norm_max,
         }, epoch_label)
 
-        raw_log_metrics = {
-            "Objective_Loss": raw_metrics["objective_loss"],
-            "F1_Macro": raw_metrics["f1_macro"],
-            "Acc": raw_metrics["accuracy"],
-            "Cloudy_Precision": cloudy_precision,
-            "Cloudy_Recall": cloudy_recall,
+        ema_log_metrics = {
+            "Objective_Loss": ema_raw_metrics["objective_loss"],
+            "F1_Macro": ema_raw_metrics["f1_macro"],
+            "Acc": ema_raw_metrics["accuracy"],
         }
-        for cls_name, cls_f1 in raw_metrics["per_class_f1"].items():
-            raw_log_metrics[f"F1_{cls_name}"] = cls_f1
-        logger.log_metrics("val_raw", raw_log_metrics, epoch_label)
+        for cls_name, cls_f1 in ema_raw_metrics["per_class_f1"].items():
+            ema_log_metrics[f"F1_{cls_name}"] = cls_f1
+        logger.log_metrics("val_ema_raw", ema_log_metrics, epoch_label)
 
-        biased_log_metrics = {
-            "F1_Macro": biased_metrics["f1_macro"],
-            "Acc": biased_metrics["accuracy"],
-        }
-        for cls_name, cls_f1 in biased_metrics["per_class_f1"].items():
-            biased_log_metrics[f"F1_{cls_name}"] = cls_f1
-        logger.log_metrics("val_biased", biased_log_metrics, epoch_label)
+        logger.log_metrics("val_ema_biased", {
+            "F1_Macro": ema_biased_metrics["f1_macro"],
+            "Acc": ema_biased_metrics["accuracy"],
+        }, epoch_label)
 
         logger.log_metrics("val_confusion_raw", {
             "Sunny_to_Cloudy_Rate": confusion_rates["sunny"],
@@ -925,9 +967,9 @@ def train_teacher(resume_path=None):
         }, epoch_label)
         logger.flush()
 
-        raw_val_f1 = raw_metrics["f1_macro"]
-        if raw_val_f1 > best_f1:
-            best_f1 = raw_val_f1
+        ema_val_f1 = ema_raw_metrics["f1_macro"]
+        if ema_val_f1 > best_f1:
+            best_f1 = ema_val_f1
             phase_best = phase2_best if is_p2 else phase1_best
             best_model_state = _capture_ema_model_state(teacher, ema)
             _save_best_state(
@@ -954,11 +996,10 @@ def train_teacher(resume_path=None):
             logger.run_id,
         )
 
-    print(f"\nPhase 2 done. Best EMA Raw F1: {best_f1:.4f}")
+    if best_model_state is None:
+        raise RuntimeError("教师训练结束但未产生最佳模型权重")
     logger.close()
 
-    if best_model_state is None:
-        raise RuntimeError("教师训练结束但未产生最佳 EMA 权重")
     _unwrap(teacher).load_state_dict(best_model_state)
     print(f"\n{'='*60}")
     print(f"✓ 教师训练完成 - Best EMA Raw F1: {best_f1:.4f}")
