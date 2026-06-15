@@ -902,16 +902,3 @@ def create_dataloaders(
     return train_loader, val_loader, class_counts, class_names
 
 
-def compute_class_weights(class_counts):
-    """
-    根据类别样本数计算 FocalLoss 的 alpha 参数
-
-    Args:
-        class_counts: np.ndarray — 各类别样本数
-
-    Returns:
-        torch.Tensor: 归一化的 alpha 权重
-    """
-    alpha = 1.0 / (class_counts + 1e-8)
-    alpha = alpha / alpha.sum() * len(class_counts)
-    return torch.tensor(alpha, dtype=torch.float32)

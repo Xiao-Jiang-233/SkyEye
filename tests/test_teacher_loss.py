@@ -12,11 +12,9 @@ from models.distill_wrapper import (
     decoupled_kd_loss,
 )
 from training.train_teacher import (
-    ConfusionPenaltyLoss,
     EMA,
-    FocalLoss,
-    _create_classification_criterion,
     _create_teacher_optimizer,
+    _make_criterion,
     _optimizer_scope_lrs,
     evaluate,
 )
@@ -266,67 +264,14 @@ class TeacherLossStrategyTests(unittest.TestCase):
         self.class_counts = np.full(len(self.class_names), 10_000)
         self.device = torch.device("cpu")
 
-    def test_balanced_default_uses_plain_cross_entropy(self):
-        criterion = _create_classification_criterion(
-            {
-                "use_focal_loss": False,
-                "label_smoothing": 0.0,
-                "per_class_label_smoothing": {},
-                "confusion_penalty_weight": 0.0,
-            },
-            self.class_counts,
-            self.class_names,
+    def test_criterion_is_cross_entropy(self):
+        criterion = _make_criterion(
+            {"label_smoothing": 0.0},
             self.device,
-            include_confusion_penalty=True,
         )
 
         self.assertIsInstance(criterion, nn.CrossEntropyLoss)
         self.assertEqual(criterion.label_smoothing, 0.0)
-
-    def test_focal_loss_remains_available_by_config(self):
-        criterion = _create_classification_criterion(
-            {
-                "use_focal_loss": True,
-                "focal_gamma": 1.5,
-                "label_smoothing": 0.0,
-                "per_class_label_smoothing": {},
-                "confusion_penalty_weight": 0.0,
-            },
-            self.class_counts,
-            self.class_names,
-            self.device,
-        )
-
-        self.assertIsInstance(criterion, FocalLoss)
-        self.assertEqual(criterion.gamma, 1.5)
-        torch.testing.assert_close(
-            criterion.alpha,
-            torch.ones(len(self.class_names)),
-        )
-
-    def test_confusion_penalty_is_weight_gated(self):
-        cfg = {
-            "use_focal_loss": False,
-            "label_smoothing": 0.0,
-            "per_class_label_smoothing": {},
-            "confusion_penalty_weight": 0.3,
-        }
-        loss_fn = _create_classification_criterion(
-            cfg,
-            self.class_counts,
-            self.class_names,
-            self.device,
-            include_confusion_penalty=True,
-        )
-
-        self.assertIsInstance(loss_fn, ConfusionPenaltyLoss)
-        cloudy = self.class_names.index("cloudy")
-        for source in ("sunny", "rainy", "foggy"):
-            source_idx = self.class_names.index(source)
-            self.assertEqual(
-                loss_fn.penalty_matrix[source_idx, cloudy].item(),
-                1.0,
-            )
 
 
 class EMATests(unittest.TestCase):

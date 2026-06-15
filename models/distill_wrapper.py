@@ -382,7 +382,7 @@ class DistillationTrainer:
             self.scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 self._optimizer_parameters,
-                max_norm=1.0,
+                max_norm=self.cfg.get("grad_clip_max_norm", 1.0),
             )
             self.scaler.step(optimizer)
             self.scaler.update()
@@ -390,7 +390,7 @@ class DistillationTrainer:
             total_loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 self._optimizer_parameters,
-                max_norm=1.0,
+                max_norm=self.cfg.get("grad_clip_max_norm", 1.0),
             )
             optimizer.step()
 
@@ -425,7 +425,7 @@ class DistillationTrainer:
         optimizer = optim.AdamW(
             self._optimizer_parameters,
             lr=self.cfg["kd_lr"],
-            weight_decay=1e-4,
+            weight_decay=self.cfg.get("kd_weight_decay", 1e-4),
             fused=self.device.type == "cuda",
         )
 

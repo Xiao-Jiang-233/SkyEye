@@ -22,7 +22,7 @@ from tqdm import tqdm
 
 from config import CONFIG
 from models.weather_efficientnet import WeatherEfficientNet
-from data.dataset import create_dataloaders, compute_class_weights
+from data.dataset import create_dataloaders
 from utils.checkpoint import (
     TRAINING_BACKUP_VERSION,
     atomic_torch_save,
@@ -75,175 +75,12 @@ def mixup_data(x, y, alpha=0.1):
     return mixed_x, y_a, y_b, lam
 
 
-class FocalLoss(nn.Module):
-    """
-    Focal Loss for 类别不平衡 + label smoothing
-
-    FL = -(1 - pt)^γ × CE_smoothed
-
-    支持 per-class label smoothing（方案 D）：dict 格式按类名分配不同平滑值。
-
-    Args:
-        alpha: Tensor — 各类别权重
-        gamma: float — 聚焦参数（默认 1.0）
-        label_smoothing: float | dict — 标签平滑 ε。float 全局统一；dict 按类名映射
-        reduction: str — 'mean' / 'sum'
-        class_names: list — 类名列表（per-class smoothing 时需要）
-    """
-
-    def __init__(
-        self,
-        alpha=None,
-        gamma=1.0,
-        label_smoothing: float | dict = 0.0,
-        reduction='mean',
-        class_names=None,
-    ):
-        super().__init__()
-        self.alpha = alpha
-        self.gamma = gamma
-        self.reduction = reduction
-        self.class_names = class_names or []
-
-        if isinstance(label_smoothing, dict):
-            self.per_class_ls = torch.zeros(len(class_names) if class_names else 6)
-            for cls_name, eps in label_smoothing.items():
-                if cls_name in self.class_names:
-                    self.per_class_ls[self.class_names.index(cls_name)] = eps
-            self.label_smoothing = 0.0
-        else:
-            self.per_class_ls = None
-            self.label_smoothing = label_smoothing
-
-    def forward(self, inputs, targets):
-        if self.per_class_ls is not None and self.class_names:
-            smoothing_vals = self.per_class_ls.to(inputs.device)[targets]
-            n_classes = inputs.size(1)
-            log_probs = torch.log_softmax(inputs, dim=1)
-            ce_onehot = -log_probs.gather(1, targets.unsqueeze(1)).squeeze(1)
-            ce_uniform = -log_probs.mean(dim=1)
-            ce_loss = (1 - smoothing_vals) * ce_onehot + smoothing_vals * ce_uniform
-        else:
-            ce_loss = nn.functional.cross_entropy(
-                inputs, targets, reduction='none', label_smoothing=self.label_smoothing,
-            )
-
-        probs = torch.softmax(inputs, dim=1)
-        pt = probs.gather(1, targets.unsqueeze(1)).squeeze(1).clamp(min=1e-7)
-        focal_loss = (1 - pt) ** self.gamma * ce_loss
-
-        if self.alpha is not None:
-            if self.alpha.device != inputs.device:
-                self.alpha = self.alpha.to(inputs.device)
-            focal_loss = self.alpha[targets] * focal_loss
-
-        if self.reduction == 'mean':
-            return focal_loss.mean()
-        return focal_loss.sum()
-
-
-# ============================================================
-# ConfusionPenaltyLoss（方案 B）— 对特定混淆方向施加额外惩罚
-# ============================================================
-class ConfusionPenaltyLoss(nn.Module):
-    """
-    包装现有 loss，叠加混淆矩阵惩罚项
-
-    L = base_loss + λ × Σ p(y'≠y) × M[y][y']
-
-    Args:
-        base_criterion: nn.Module — 基础损失函数
-        penalty_matrix: Tensor (C, C) — 混淆惩罚权重矩阵
-        penalty_weight: float — 惩罚项强度 λ
-        class_names: list
-    """
-
-    def __init__(self, base_criterion, penalty_matrix, penalty_weight=0.3, class_names=None):
-        super().__init__()
-        self.base_criterion = base_criterion
-        self.penalty_weight = penalty_weight
-        self.class_names = class_names or []
-        self.register_buffer('penalty_matrix', penalty_matrix)
-
-    def forward(self, inputs, targets):
-        base_loss = self.base_criterion(inputs, targets)
-
-        if self.penalty_weight > 0 and self.penalty_matrix is not None:
-            probs = torch.softmax(inputs, dim=1)
-            penalty = (probs * self.penalty_matrix[targets]).sum(dim=1)
-            return base_loss + self.penalty_weight * penalty.mean()
-        return base_loss
-
-
-def _create_classification_criterion(
-    cfg,
-    class_counts,
-    class_names,
-    device,
-    include_confusion_penalty=False,
-):
-    """按配置创建教师分类损失，避免各阶段策略漂移。"""
-    smoothing = (
-        cfg.get("per_class_label_smoothing", {})
-        or cfg.get("label_smoothing", 0.0)
-    )
-
-    if cfg.get("use_focal_loss", False):
-        base_criterion = FocalLoss(
-            alpha=compute_class_weights(class_counts),
-            gamma=cfg.get("focal_gamma", 1.0),
-            label_smoothing=smoothing,
-            class_names=class_names,
-        ).to(device)
-        loss_name = f"FocalLoss(gamma={cfg.get('focal_gamma', 1.0)})"
-    elif isinstance(smoothing, dict) and any(
-        float(value) > 0 for value in smoothing.values()
-    ):
-        # gamma=0 时 FocalLoss 退化为支持 per-class smoothing 的交叉熵。
-        base_criterion = FocalLoss(
-            alpha=None,
-            gamma=0.0,
-            label_smoothing=smoothing,
-            class_names=class_names,
-        ).to(device)
-        loss_name = "PerClassSmoothedCrossEntropy"
-    else:
-        global_smoothing = 0.0 if isinstance(smoothing, dict) else float(smoothing)
-        base_criterion = nn.CrossEntropyLoss(
-            label_smoothing=global_smoothing,
-        ).to(device)
-        loss_name = f"CrossEntropy(label_smoothing={global_smoothing})"
-
-    penalty_weight = (
-        float(cfg.get("confusion_penalty_weight", 0.0))
-        if include_confusion_penalty
-        else 0.0
-    )
-    if penalty_weight <= 0:
-        print(f"Classification loss: {loss_name}")
-        return base_criterion
-
-    num_classes = len(class_names)
-    penalty_matrix = torch.zeros(num_classes, num_classes)
-    cloudy_idx = class_names.index("cloudy") if "cloudy" in class_names else None
-    penalties = []
-    if cloudy_idx is not None:
-        for source_name in ("sunny", "rainy", "foggy"):
-            if source_name in class_names:
-                source_idx = class_names.index(source_name)
-                penalty_matrix[source_idx, cloudy_idx] = 1.0
-                penalties.append(f"{source_name}->{class_names[cloudy_idx]}")
-
-    print(
-        f"Classification loss: {loss_name} + ConfusionPenalty("
-        f"{', '.join(penalties)}, lambda={penalty_weight})"
-    )
-    return ConfusionPenaltyLoss(
-        base_criterion,
-        penalty_matrix,
-        penalty_weight=penalty_weight,
-        class_names=class_names,
-    ).to(device)
+def _make_criterion(cfg, device):
+    """创建教师交叉熵损失。"""
+    smoothing = float(cfg.get("label_smoothing", 0.0))
+    criterion = nn.CrossEntropyLoss(label_smoothing=smoothing).to(device)
+    print(f"Classification loss: CrossEntropy(label_smoothing={smoothing})")
+    return criterion
 
 
 # ============================================================
@@ -382,11 +219,7 @@ def _teacher_resume_config(cfg):
         "teacher_crop_pct",
         "teacher_warmup_epochs",
         "mixup_alpha",
-        "use_focal_loss",
-        "focal_gamma",
         "label_smoothing",
-        "per_class_label_smoothing",
-        "confusion_penalty_weight",
         "ema_decay",
         "fp16",
         "amp_dtype",
@@ -651,13 +484,7 @@ def train_teacher(resume_path=None):
         pretrained=(backup is None and cfg["teacher_pretrained"]),
     )
 
-    criterion = _create_classification_criterion(
-        cfg,
-        class_counts,
-        class_names,
-        device,
-        include_confusion_penalty=False,
-    )
+    criterion = _make_criterion(cfg, device)
 
     optimizer = _create_teacher_optimizer(cfg, teacher)
     warmup_ep = cfg.get("teacher_warmup_epochs", 2)
@@ -762,7 +589,7 @@ def train_teacher(resume_path=None):
                 scaler.unscale_(optimizer)
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     teacher.parameters(),
-                    max_norm=1.0,
+                    max_norm=cfg.get("grad_clip_max_norm", 1.0),
                 )
                 scaler.step(optimizer)
                 scaler.update()
@@ -770,7 +597,7 @@ def train_teacher(resume_path=None):
                 loss.backward()
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     teacher.parameters(),
-                    max_norm=1.0,
+                    max_norm=cfg.get("grad_clip_max_norm", 1.0),
                 )
                 optimizer.step()
 

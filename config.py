@@ -132,7 +132,9 @@ CONFIG = {
     "kd_feature_reductions": [8, 16, 32],
     "kd_epochs": 20,
     "kd_lr": 3e-4,
+    "kd_weight_decay": 1e-4,        # 蒸馏 AdamW 正则化
     "kd_lr_warmup_epochs": 2,       # Student LR warmup，占总轮数 10%
+    "grad_clip_max_norm": 1.0,       # 梯度裁剪阈值
 
 
     # ---- 通用 ----
@@ -149,15 +151,8 @@ CONFIG = {
     "teacher_resume_backup": None,  # e.g. results/checkpoints/teacher/teacher_backup_epoch_08.pth
     "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
     "label_smoothing": 0.0,      # MixUp 已提供软标签正则，避免重复平滑
-    "per_class_label_smoothing": {},  # 关闭：冲突标签上会进一步模糊类别边界
-    "use_focal_loss": False,      # 六类均衡且存在标签冲突，避免放大难例/噪声
-    "focal_gamma": 1.0,           # 仅在重新启用 FocalLoss 时生效
     "mixup_alpha": 0.1,            # 消融实验最优；降低不自然天气混合，0.0=关闭
     "ema_decay": 0.99993,          # 半衰期约 1.8-2.1 epoch
-
-    # ---- Cost-Sensitive Loss（方案 B）----
-    # 对 cloudy 收容的混淆方向施加额外惩罚（sunny/rainy/foggy → cloudy）
-    "confusion_penalty_weight": 0.0,  # 消融无稳定收益；避免与 sunny 过采样重复校正
 
     # ---- 推理 ----
     "inference_device": "cpu",           # 比赛评测用 CPU 推理

@@ -188,7 +188,7 @@ tensorboard --logdir results/tb_results/
 - 教师模型最终保存到 `results/teacher_best.pth`（训练周期备份在 `results/checkpoints/teacher/`）
 - **Windows**：PowerShell 命令（`Test-Path`、`Remove-Item` 等）需用 `PowerShell` 工具，不要通过 `Bash` 执行
 - **NotebookEdit**：`git checkout`/`git stash` 后需先重新 `Read` notebook，否则会报 "modified since read" 错误
-- **nn.Module 损失函数**：带 buffer 的损失（如 ConfusionPenaltyLoss）需 `.to(device)`，`register_buffer` 确保 buffer 随 module 移动
+- **nn.Module 损失函数**：带 buffer 的损失需 `.to(device)`，`register_buffer` 确保 buffer 随 module 移动
 - **分批 commit**：同一文件跨批次改动交织时，`git add -p` 处理不了。正确方式：备份最终状态 → reset → 逐批手动编辑 → 逐批 commit
 
 ## 核心依赖

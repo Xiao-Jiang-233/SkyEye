@@ -100,9 +100,6 @@ weather_model.onnx → CPU 推理
 | 方案 | 状态 | 废弃原因 |
 |------|------|----------|
 | DRW 延迟过采样（sunny 2×） | 已移除 | 六类均衡数据不适用 DRW；对齐 ConvNeXt 官方 |
-| ConfusionPenaltyLoss | 已关闭 | 消融无稳定收益 |
-| Per-Class Label Smoothing | 已关闭 | 避免与 MixUp 重复软化 |
-| Cost-Sensitive Loss | 已关闭 | 消融无稳定收益 |
 
 ### 5.2 知识蒸馏（ConvNeXt-Small → MobileNetV4-Medium）
 
@@ -133,11 +130,7 @@ MobileNetV4-Medium@256 (.pth)
 | `num_classes` | 6 | cloudy/foggy/rainy/snowy/sunny/thundery |
 | `teacher_lr` | 3e-5 | 预训练 ConvNeXt backbone 学习率 |
 | `teacher_head_lr` | 3e-4 | 新初始化线性分类头学习率（10×） |
-| `use_focal_loss` | false | 六类均衡且存在冲突标签，默认使用 CrossEntropy |
-| `focal_gamma` | 1.0 | 仅在重新启用 FocalLoss 时生效 |
 | `mixup_alpha` | 0.1 | 唯一软标签正则；消融实验最优 |
-| `per_class_label_smoothing` | `{}` | 当前关闭 |
-| `confusion_penalty_weight` | 0.0 | 当前关闭；避免与 sunny 过采样重复校正 |
 | `sam_rho` | 0.05 | 已移除，仅保留历史记录 |
 | `ema_decay` | 0.99993 | 半衰期约 1.8-2.1 epoch；按 EMA Macro F1 选优 |
 | `dkd_temperature` | 4.0 | DKD 温度 |
