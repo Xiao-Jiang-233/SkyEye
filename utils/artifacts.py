@@ -7,7 +7,7 @@ import tempfile
 
 from utils.logit_bias import get_logit_bias_config
 
-ONNX_MANIFEST_VERSION = 1
+ONNX_MANIFEST_VERSION = 2
 
 
 def sha256_file(path, chunk_size=1024 * 1024):
@@ -31,7 +31,8 @@ def deployment_config(cfg):
         "model_name": cfg["student_model"],
         "num_classes": cfg["num_classes"],
         "class_names": list(cfg["active_class_names"]),
-        "img_size": cfg["img_size"],
+        "img_size": cfg["student_img_size"],
+        "crop_pct": cfg["student_crop_pct"],
         "student_logit_bias": get_logit_bias_config(cfg, "student"),
     }
 

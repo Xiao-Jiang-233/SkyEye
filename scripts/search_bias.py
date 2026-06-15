@@ -71,8 +71,8 @@ def main():
     parser = argparse.ArgumentParser(description="Logit Bias 网格搜索")
     parser.add_argument("--ckpt", default=CONFIG["teacher_ckpt"],
                         help=f"模型 checkpoint（默认: {CONFIG['teacher_ckpt']}）")
-    parser.add_argument("--model", "-m", default="efficientnet_b4",
-                        help="模型架构（默认: efficientnet_b4）")
+    parser.add_argument("--model", "-m", default=CONFIG["teacher_model"],
+                        help=f"模型架构（默认: {CONFIG['teacher_model']}）")
     parser.add_argument("--device", default=CONFIG["device"],
                         help=f"设备（默认: {CONFIG['device']}）")
     parser.add_argument(
@@ -88,6 +88,22 @@ def main():
     profile = args.profile or infer_bias_profile(
         args.model,
         args.ckpt,
+    )
+    is_student = args.model == cfg["student_model"] or profile == "student"
+    img_size = (
+        cfg["student_img_size"]
+        if is_student
+        else cfg["teacher_img_size"]
+    )
+    crop_pct = (
+        cfg["student_crop_pct"]
+        if is_student
+        else cfg["teacher_crop_pct"]
+    )
+    eval_batch_size = (
+        cfg["kd_batch_size"]
+        if is_student
+        else cfg["teacher_batch_size"]
     )
     print(f"Device: {device}")
     print(f"Checkpoint: {args.ckpt}")
@@ -105,7 +121,10 @@ def main():
 
     # ---- 加载并拆分 holdout 验证集 ----
     data_root = prepare_data()
-    full_dataset = ImageFolder(data_root, transform=get_val_transforms(cfg["img_size"]))
+    full_dataset = ImageFolder(
+        data_root,
+        transform=get_val_transforms(img_size, crop_pct=crop_pct),
+    )
     class_names = full_dataset.classes
     print(f"Data: {len(full_dataset)} images, {len(class_names)} classes: {class_names}")
 
@@ -120,13 +139,13 @@ def main():
     evaluation_ds = Subset(full_dataset, evaluation_indices)
     calibration_loader = DataLoader(
         calibration_ds,
-        batch_size=cfg["batch_size"],
+        batch_size=eval_batch_size,
         shuffle=False,
         num_workers=0,
     )
     evaluation_loader = DataLoader(
         evaluation_ds,
-        batch_size=cfg["batch_size"],
+        batch_size=eval_batch_size,
         shuffle=False,
         num_workers=0,
     )

@@ -29,6 +29,11 @@ def infer_bias_profile(model_name=None, checkpoint_path=None):
         for part in (model_name, checkpoint_path)
         if part
     )
-    if "b0" in text or "student" in text or "distill" in text:
+    if (
+        "mobilenet" in text
+        or "b0" in text
+        or "student" in text
+        or "distill" in text
+    ):
         return "student"
     return "teacher"

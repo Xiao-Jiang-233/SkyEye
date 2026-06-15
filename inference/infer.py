@@ -10,16 +10,20 @@ import torch
 import numpy as np
 from PIL import Image
 import torchvision.transforms as transforms
+from torchvision.transforms import InterpolationMode
 
 from config import CONFIG
 from utils.artifacts import validate_deployment_artifact
 from utils.logit_bias import build_logit_bias
 
 
-def _get_transform(img_size=380):
+def _get_transform(img_size=256, crop_pct=0.95):
     """获取推理用 transform"""
     return transforms.Compose([
-        transforms.Resize(int(img_size * 1.14)),
+        transforms.Resize(
+            int(round(img_size / crop_pct)),
+            interpolation=InterpolationMode.BICUBIC,
+        ),
         transforms.CenterCrop(img_size),
         transforms.ToTensor(),
         transforms.Normalize(
@@ -107,6 +111,21 @@ def load_model(model_path=None, device=None):
     onnx_path = cfg["onnx_path"]
     int8_path = cfg["onnx_int8_path"]
     use_int8 = cfg.get("use_int8_quantization", False)
+    import onnxruntime as ort
+
+    session_options = ort.SessionOptions()
+    session_options.intra_op_num_threads = cfg.get(
+        "ort_intra_op_num_threads",
+        4,
+    )
+    session_options.inter_op_num_threads = cfg.get(
+        "ort_inter_op_num_threads",
+        1,
+    )
+    session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    session_options.graph_optimization_level = (
+        ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    )
 
     # 显式指定 model_path → 跳过 ONNX，直接走 PyTorch 路径
     explicit_path = model_path is not None
@@ -120,9 +139,9 @@ def load_model(model_path=None, device=None):
             "int8",
         )
         if valid:
-            import onnxruntime as ort
             session = ort.InferenceSession(
                 int8_path,
+                sess_options=session_options,
                 providers=["CPUExecutionProvider"],
             )
             print(f"Model loaded: {int8_path}  (ONNX INT8)")
@@ -138,9 +157,9 @@ def load_model(model_path=None, device=None):
             "fp32",
         )
         if valid:
-            import onnxruntime as ort
             session = ort.InferenceSession(
                 onnx_path,
+                sess_options=session_options,
                 providers=["CPUExecutionProvider"],
             )
             print(f"Model loaded: {onnx_path}  (ONNX FP32)")
@@ -203,7 +222,10 @@ def predict_image(image_path, model=None, device=None):
 
     with Image.open(image_path) as image:
         img = image.convert("RGB")
-    transform = _get_transform(CONFIG["img_size"])
+    transform = _get_transform(
+        CONFIG["student_img_size"],
+        CONFIG["student_crop_pct"],
+    )
     tensor = transform(img).unsqueeze(0)
 
     logits = _predict_logits(model, tensor, device)
@@ -288,7 +310,10 @@ def predict_batch(
     if batch_size <= 0:
         raise ValueError("batch_size 必须大于 0")
 
-    transform = _get_transform(CONFIG["img_size"])
+    transform = _get_transform(
+        CONFIG["student_img_size"],
+        CONFIG["student_crop_pct"],
+    )
     results = []
     for start in range(0, len(image_paths), batch_size):
         batch_paths = image_paths[start:start + batch_size]

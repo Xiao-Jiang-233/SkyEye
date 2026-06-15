@@ -1,8 +1,8 @@
 # ============ inference/export_onnx.py ============
 """
-ONNX 模型导出 + INT8 量化 + CPU 推理测速
+ONNX 模型导出 + 可选 INT8 量化 + CPU 推理测速
 
-流程：PyTorch → ONNX FP32 → INT8 动态量化 → CPU Benchmark
+默认流程：PyTorch → ONNX FP32 → CPU Benchmark
 输出：results/weather_model.onnx, results/weather_model_int8.onnx
 """
 import os
@@ -80,7 +80,13 @@ def export_to_onnx(model_path, onnx_path=None):
             f"{get_logit_bias_config(cfg, 'student')}"
         )
 
-    dummy_input = torch.randn(1, 3, cfg["img_size"], cfg["img_size"]).to(device)
+    student_size = cfg["student_img_size"]
+    dummy_input = torch.randn(
+        1,
+        3,
+        student_size,
+        student_size,
+    ).to(device)
 
     torch.onnx.export(
         model,
@@ -124,7 +130,12 @@ def validate_onnx_pair(onnx_path, int8_path, sample_input=None):
     if sample_input is None:
         rng = np.random.default_rng(cfg["seed"])
         sample_input = rng.standard_normal(
-            (8, 3, cfg["img_size"], cfg["img_size"]),
+            (
+                8,
+                3,
+                cfg["student_img_size"],
+                cfg["student_img_size"],
+            ),
             dtype=np.float32,
         )
     sample_input = np.asarray(sample_input, dtype=np.float32)
@@ -189,7 +200,9 @@ def quantize_to_int8(
     validation_input=None,
 ):
     """
-    对 FP32 ONNX 模型进行 INT8 动态量化（CPU 推理加速 2-4×）
+    对 FP32 ONNX 模型进行实验性 INT8 动态量化。
+
+    当前卷积学生模型在已测 CPU 上会显著减速，因此默认不调用。
 
     Args:
         onnx_path: str — FP32 ONNX 路径
@@ -248,14 +261,38 @@ def benchmark_cpu(onnx_path=None, int8_path=None, warmup=20, runs=100):
     """
     cfg = CONFIG
     onnx_path = onnx_path or cfg["onnx_path"]
-    int8_path = int8_path or cfg["onnx_int8_path"]
+    if int8_path is None and cfg.get("use_int8_quantization", False):
+        candidate = cfg["onnx_int8_path"]
+        int8_path = candidate if os.path.isfile(candidate) else None
 
-    dummy = np.random.randn(1, 3, cfg["img_size"], cfg["img_size"]).astype(np.float32)
+    dummy = np.random.randn(
+        1,
+        3,
+        cfg["student_img_size"],
+        cfg["student_img_size"],
+    ).astype(np.float32)
     providers = ['CPUExecutionProvider']
     results = {}
+    session_options = ort.SessionOptions()
+    session_options.intra_op_num_threads = cfg.get(
+        "ort_intra_op_num_threads",
+        4,
+    )
+    session_options.inter_op_num_threads = cfg.get(
+        "ort_inter_op_num_threads",
+        1,
+    )
+    session_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    session_options.graph_optimization_level = (
+        ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    )
 
     # --- FP32 ---
-    session_fp32 = ort.InferenceSession(onnx_path, providers=providers)
+    session_fp32 = ort.InferenceSession(
+        onnx_path,
+        sess_options=session_options,
+        providers=providers,
+    )
     fp32_input_name = session_fp32.get_inputs()[0].name
     for _ in range(warmup):
         _ = session_fp32.run(None, {fp32_input_name: dummy})
@@ -273,7 +310,11 @@ def benchmark_cpu(onnx_path=None, int8_path=None, warmup=20, runs=100):
 
     # --- INT8 ---
     if int8_path:
-        session_int8 = ort.InferenceSession(int8_path, providers=providers)
+        session_int8 = ort.InferenceSession(
+            int8_path,
+            sess_options=session_options,
+            providers=providers,
+        )
         int8_input_name = session_int8.get_inputs()[0].name
         for _ in range(warmup):
             _ = session_int8.run(None, {int8_input_name: dummy})
@@ -296,5 +337,7 @@ def benchmark_cpu(onnx_path=None, int8_path=None, warmup=20, runs=100):
 
 if __name__ == "__main__":
     onnx_path = export_to_onnx(CONFIG["distilled_ckpt"])
-    int8_path = quantize_to_int8(onnx_path)
+    int8_path = None
+    if CONFIG.get("use_int8_quantization", False):
+        int8_path = quantize_to_int8(onnx_path)
     benchmark_cpu(onnx_path, int8_path)

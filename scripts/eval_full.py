@@ -45,7 +45,13 @@ def main():
     )
     parser.add_argument(
         "--model", "-m", default=None,
-        help="模型架构（默认: 从路径推断，含 b0→efficientnet_b0，含 b4→efficientnet_b4）",
+        help="模型架构（默认: teacher checkpoint 用 teacher_model，否则用 student_model）",
+    )
+    parser.add_argument(
+        "--img-size",
+        type=int,
+        default=None,
+        help="评估输入尺寸（默认按 teacher/student 配置选择）",
     )
     parser.add_argument(
         "--full", action="store_true",
@@ -71,10 +77,10 @@ def main():
     # 自动推断模型架构
     if args.model:
         model_name = args.model
-    elif "b0" in args.checkpoint.lower() or "student" in args.checkpoint.lower():
-        model_name = "efficientnet_b0"
+    elif "student" in args.checkpoint.lower():
+        model_name = CONFIG["student_model"]
     else:
-        model_name = "efficientnet_b4"
+        model_name = CONFIG["teacher_model"]
     bias_profile = (
         args.bias_profile
         or infer_bias_profile(model_name, args.checkpoint)
@@ -84,6 +90,22 @@ def main():
     )
 
     cfg = CONFIG
+    is_student = model_name == cfg["student_model"] or bias_profile == "student"
+    img_size = args.img_size or (
+        cfg["student_img_size"]
+        if is_student
+        else cfg["teacher_img_size"]
+    )
+    crop_pct = (
+        cfg["student_crop_pct"]
+        if is_student
+        else cfg["teacher_crop_pct"]
+    )
+    eval_batch_size = (
+        cfg["kd_batch_size"]
+        if is_student
+        else cfg["teacher_batch_size"]
+    )
     device = torch.device(cfg["device"])
     print(f"Device: {device}")
 
@@ -100,7 +122,10 @@ def main():
 
     # 数据集
     data_root = prepare_data()
-    full_dataset = ImageFolder(data_root, transform=get_val_transforms(cfg["img_size"]))
+    full_dataset = ImageFolder(
+        data_root,
+        transform=get_val_transforms(img_size, crop_pct=crop_pct),
+    )
     class_names = full_dataset.classes
     print(f"Dataset: {len(full_dataset)} images, {len(class_names)} classes: {class_names}")
 
@@ -137,7 +162,7 @@ def main():
 
     # Windows 全量评估需 num_workers=0（共享内存限制）
     nw = 0
-    loader = DataLoader(eval_dataset, batch_size=cfg["batch_size"], shuffle=False,
+    loader = DataLoader(eval_dataset, batch_size=eval_batch_size, shuffle=False,
                         num_workers=nw, pin_memory=torch.cuda.is_available())
     print(f"Evaluating: {label} (num_workers={nw})")
 
