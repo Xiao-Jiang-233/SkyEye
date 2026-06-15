@@ -64,7 +64,7 @@
 
 ```
 ConvNeXt-Small (教师, 384px)
-    │ CrossEntropy + MixUp + EMA + Sunny Oversampling
+    │ CrossEntropy + MixUp + EMA + BF16
     ▼
 teacher_best.pth (当前: Holdout Raw Macro F1 0.8735)
     │ DKD (TCKD + NCKD) + Feature MSE
@@ -106,22 +106,21 @@ weather_model.onnx → CPU 推理
 
 ### 5.1 教师训练（ConvNeXt-Small, 384px）
 
-训练不限时，当前 20 epoch 方案（P1: 12 + P2: 8）。P2 占后 40%，用于 sunny 过采样后的边界校准。SAM 已移除（实验证明导致 F1 从 0.8931 跌至 0.8744）。
+训练不限时，单阶段 Cosine 20 epoch。对齐 ConvNeXt 官方训练风格：Warmup(2ep) → Cosine(18ep, eta_min=5e-6)，无 DRW 过采样、无阶段分割。SAM 已移除（实验证明导致 F1 从 0.8931 跌至 0.8744）。
 
-| 阶段 | Epochs | 策略 |
-|------|--------|------|
-| Phase 1 | 1-12 | 标准采样 + CrossEntropy + MixUp α=0.1；前 2 轮 LR warmup |
-| Phase 2 | 13-20 | sunny 2× + CrossEntropy + MixUp α=0.1 + 低 LR |
+| Epochs | 策略 |
+|--------|------|
+| 1-2 | LR warmup (0.1→1.0) + CE + MixUp α=0.1 |
+| 3-20 | Cosine 退火 + CE + MixUp α=0.1 |
 
-**sunny→cloudy 混淆四方案**：
+**已废弃的策略**（历史记录）：
 
-| 方案 | 实现 | 生效位置 |
+| 方案 | 状态 | 废弃原因 |
 |------|------|----------|
-| B: Cost-Sensitive Loss | 已关闭；消融无稳定收益 | 可选实验 |
-| C: Sunny Oversampling | Phase 2 对 sunny 做 2× 过采样 | Phase 2 数据加载 |
-| D: Per-Class Smoothing | 已关闭；避免与 MixUp 重复软化 | 可选实验 |
-
-历史组合曾降低 sunny→cloudy 混淆，但在独立消融中 ConfusionPenalty 未体现稳定收益；当前仅保留已验证有效的 sunny 过采样，其他定向损失默认关闭。
+| DRW 延迟过采样（sunny 2×） | 已移除 | 六类均衡数据不适用 DRW；对齐 ConvNeXt 官方 |
+| ConfusionPenaltyLoss | 已关闭 | 消融无稳定收益 |
+| Per-Class Label Smoothing | 已关闭 | 避免与 MixUp 重复软化 |
+| Cost-Sensitive Loss | 已关闭 | 消融无稳定收益 |
 
 ### 5.2 知识蒸馏（ConvNeXt-Small → MobileNetV4-Medium）
 
@@ -200,7 +199,7 @@ SkyEye/
 │   ├── weather_efficientnet.py     # EfficientNet 封装
 │   └── distill_wrapper.py          # 蒸馏训练器
 ├── training/
-│   ├── train_teacher.py            # 教师训练（CrossEntropy+MixUp+EMA+Sunny Oversampling）
+│   ├── train_teacher.py            # 教师训练（CrossEntropy+MixUp+EMA+BF16）
 │   ├── distill_student.py          # 知识蒸馏
 │   └── prune_finetune.py           # 剪枝 + 微调（可选）
 ├── inference/

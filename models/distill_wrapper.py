@@ -428,6 +428,13 @@ class DistillationTrainer:
             weight_decay=1e-4,
         )
 
+        # DKD 预热轮数验证
+        dkd_warmup = self.cfg.get("dkd_warmup_epochs", 4)
+        if not 0 <= dkd_warmup <= self.cfg["kd_epochs"]:
+            raise ValueError(
+                "dkd_warmup_epochs 必须在 [0, kd_epochs] 内"
+            )
+
         # 调度器：Linear warmup → CosineAnnealing
         warmup_epochs = self.cfg.get("kd_lr_warmup_epochs", 2)
         if not 0 <= warmup_epochs < self.cfg["kd_epochs"]:

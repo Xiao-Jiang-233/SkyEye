@@ -830,8 +830,6 @@ def create_dataloaders(
         img_size=None,
         batch_size=None,
         num_workers=None,
-        cloudy_oversample=False,
-        sunny_oversample=False,
         val_crop_pct=1.0):
     """
     创建训练和验证 DataLoader
@@ -841,7 +839,6 @@ def create_dataloaders(
         img_size: int — 图片尺寸
         batch_size: int — 批次大小
         num_workers: int — 数据加载线程数
-        cloudy_oversample: bool — 是否启用 Cloudy 过采样 2×（DRW 时仅在后期开启）
 
     Returns:
         tuple: (train_loader, val_loader, class_counts, class_names)
@@ -869,33 +866,6 @@ def create_dataloaders(
         cfg["val_split"],
         cfg["seed"],
     )
-
-    # ① Cloudy 过采样 2×（DRW: 仅在后 40% epoch 启用，由 train_teacher 控制）
-    class_to_idx_map = full_dataset.class_to_idx
-    if cloudy_oversample and "cloudy" in class_to_idx_map:
-        cloudy_label = class_to_idx_map["cloudy"]
-        cloudy_train_idx = [i for i in train_idx if full_dataset.targets[i] == cloudy_label]
-        oversample_count = len(cloudy_train_idx)  # 1× 追加 → 总共 2×
-        train_idx = np.concatenate([train_idx, cloudy_train_idx])
-        print(f"Cloudy oversampling: {oversample_count} → {oversample_count * 2} "
-              f"({oversample_count} duplicated, 2×)")
-    elif "cloudy" in class_to_idx_map:
-        cloudy_label = class_to_idx_map["cloudy"]
-        cloudy_count = sum(1 for i in train_idx if full_dataset.targets[i] == cloudy_label)
-        print(f"Cloudy oversampling: OFF ({cloudy_count} original samples)")
-
-    # ② Sunny 过采样 2×（方案 C：对抗 sunny→cloudy 非对称偏向）
-    if sunny_oversample and "sunny" in class_to_idx_map:
-        sunny_label = class_to_idx_map["sunny"]
-        sunny_train_idx = [i for i in train_idx if full_dataset.targets[i] == sunny_label]
-        sunny_count = len(sunny_train_idx)
-        train_idx = np.concatenate([train_idx, sunny_train_idx])
-        print(f"Sunny oversampling: {sunny_count} → {sunny_count * 2} "
-              f"({sunny_count} duplicated, 2×)")
-    elif "sunny" in class_to_idx_map:
-        sunny_label = class_to_idx_map["sunny"]
-        sunny_count = sum(1 for i in train_idx if full_dataset.targets[i] == sunny_label)
-        print(f"Sunny oversampling: OFF ({sunny_count} original samples)")
 
     # 分别创建两个 ImageFolder 实例（不同 transform）+ Subset
     train_ds = torch.utils.data.Subset(
@@ -929,9 +899,8 @@ def create_dataloaders(
     )
 
     class_names = full_dataset.classes
-    if not cloudy_oversample:
-        print(f"Classes: {class_names}")
-        print(f"Class distribution: {dict(zip(class_names, class_counts.astype(int)))}")
+    print(f"Classes: {class_names}")
+    print(f"Class distribution: {dict(zip(class_names, class_counts.astype(int)))}")
     print(f"Train samples: {len(train_ds)}, Val samples: {len(val_ds)}")
 
     return train_loader, val_loader, class_counts, class_names

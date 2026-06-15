@@ -233,14 +233,11 @@ class DKDLossTests(unittest.TestCase):
 class TrainingTimelineTests(unittest.TestCase):
     def test_teacher_timeline_is_consistent(self):
         self.assertEqual(CONFIG["teacher_epochs"], 20)
-        self.assertEqual(CONFIG["teacher_phase1_epochs"], 12)
-        self.assertEqual(CONFIG["teacher_phase2_epochs"], 8)
-        self.assertEqual(
-            CONFIG["teacher_phase1_epochs"]
-            + CONFIG["teacher_phase2_epochs"],
+        self.assertEqual(CONFIG["teacher_warmup_epochs"], 2)
+        self.assertLess(
+            CONFIG["teacher_warmup_epochs"],
             CONFIG["teacher_epochs"],
         )
-        self.assertEqual(CONFIG["teacher_warmup_epochs"], 2)
 
     def test_student_timeline_is_consistent(self):
         self.assertEqual(CONFIG["kd_epochs"], 20)
@@ -307,21 +304,14 @@ class TeacherLossStrategyTests(unittest.TestCase):
             torch.ones(len(self.class_names)),
         )
 
-    def test_confusion_penalty_is_phase_and_weight_gated(self):
+    def test_confusion_penalty_is_weight_gated(self):
         cfg = {
             "use_focal_loss": False,
             "label_smoothing": 0.0,
             "per_class_label_smoothing": {},
             "confusion_penalty_weight": 0.3,
         }
-        phase1 = _create_classification_criterion(
-            cfg,
-            self.class_counts,
-            self.class_names,
-            self.device,
-            include_confusion_penalty=False,
-        )
-        phase2 = _create_classification_criterion(
+        loss_fn = _create_classification_criterion(
             cfg,
             self.class_counts,
             self.class_names,
@@ -329,13 +319,12 @@ class TeacherLossStrategyTests(unittest.TestCase):
             include_confusion_penalty=True,
         )
 
-        self.assertIsInstance(phase1, nn.CrossEntropyLoss)
-        self.assertIsInstance(phase2, ConfusionPenaltyLoss)
+        self.assertIsInstance(loss_fn, ConfusionPenaltyLoss)
         cloudy = self.class_names.index("cloudy")
         for source in ("sunny", "rainy", "foggy"):
             source_idx = self.class_names.index(source)
             self.assertEqual(
-                phase2.penalty_matrix[source_idx, cloudy].item(),
+                loss_fn.penalty_matrix[source_idx, cloudy].item(),
                 1.0,
             )
 

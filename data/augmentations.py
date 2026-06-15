@@ -4,16 +4,16 @@ import torchvision.transforms as transforms
 from torchvision.transforms import InterpolationMode
 
 
-def get_train_transforms(img_size=384):
+def get_train_transforms(img_size):
     """
-    训练集增强：保守几何裁剪 + 水平翻转 + 轻量 RandAugment + 归一化
+    训练集增强：随机裁剪 + 水平翻转 + RandAugment + 归一化
 
     - RandomResizedCrop scale=(0.85, 1.0)：保留至少 85% 原图，避免裁剪掉雾/云/雨痕
-    - RandAugment magnitude=9：对标 EfficientNet 训练配方（Cubuk et al., NeurIPS 2020）
-      B4@380 介于 B3(300, M=9-10) 和 B5(456, M=15) 之间，M=9 为保守下限
+    - BICUBIC 插值：对 384px 教师和 256px 学生均适用
+    - RandAugment magnitude=9：对标 ConvNeXt 训练配方（Liu et al., CVPR 2022）
 
     Args:
-        img_size: int — 输入尺寸（默认 380，EfficientNet-B4 原生分辨率）
+        img_size: int — 输入尺寸（教师 384，学生 256，由调用方显式传入）
 
     Returns:
         transforms.Compose
@@ -34,12 +34,13 @@ def get_train_transforms(img_size=384):
     ])
 
 
-def get_val_transforms(img_size=384, crop_pct=1.0):
+def get_val_transforms(img_size, crop_pct=1.0):
     """
-    验证集增强：Resize + CenterCrop + 归一化
+    验证集/推理增强：Resize + CenterCrop + 归一化
 
     Args:
-        img_size: int — 输入尺寸
+        img_size: int — 输入尺寸（由调用方显式传入）
+        crop_pct: float — CenterCrop 裁剪比例
 
     Returns:
         transforms.Compose

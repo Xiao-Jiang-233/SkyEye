@@ -4,9 +4,10 @@
 
 优化策略：
   ① CrossEntropy + MixUp α=0.1，避免重复软标签正则
-  ② Phase 2 sunny 过采样 2×（data/dataset.py）
-  ③ EMA decay=0.99993；每轮仅验证 EMA 并据此选择 checkpoint
+  ② EMA decay=0.99993；每轮仅验证 EMA 并据此选择 checkpoint
+  ③ 分层 LR：backbone=3e-5，head=3e-4（10×）
   ④ BF16 autocast + 梯度裁剪（无需 GradScaler，RTX 5070 原生支持）
+  ⑤ 单阶段 Cosine 训练，无 DRW 过采样、无阶段分割
 
 输出：results/teacher_best.pth
 """
@@ -392,18 +393,6 @@ def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
     return raw_metrics
 
 
-# ============================================================
-# Phase helpers
-# ============================================================
-def _get_phase_paths(cfg):
-    """返回 (ckpt_dir, phase1_best, phase2_best)"""
-    ckpt_dir = cfg["teacher_ckpt_dir"]
-    os.makedirs(ckpt_dir, exist_ok=True)
-    p1 = os.path.join(ckpt_dir, "fast_mu_best.pth")
-    p2 = os.path.join(ckpt_dir, "fast_os_mu_best.pth")
-    return ckpt_dir, p1, p2
-
-
 def _teacher_resume_config(cfg):
     """影响教师优化轨迹、恢复时必须一致的配置。"""
     keys = (
@@ -492,7 +481,6 @@ def _save_training_backup(
         scaler,
         ckpt_dir,
         epoch,
-        phase,
         best_f1,
         best_model_state,
         class_names,
@@ -512,19 +500,13 @@ def _save_training_backup(
         "kind": "teacher_training",
         "completed_epoch": completed_epoch,
         "next_epoch_index": completed_epoch,
-        "phase": phase,
         "best_f1": best_f1,
         "best_metric": "val_ema_macro_f1",
         "best_model_state": best_model_state,
         "class_names": list(class_names),
         "model_name": cfg["teacher_model"],
         "num_classes": cfg["num_classes"],
-        "phase1_epochs": cfg["teacher_phase1_epochs"],
-        "phase2_epochs": cfg["teacher_phase2_epochs"],
-        "total_epochs": (
-            cfg["teacher_phase1_epochs"]
-            + cfg["teacher_phase2_epochs"]
-        ),
+        "total_epochs": cfg["teacher_epochs"],
         "training_config": _teacher_resume_config(cfg),
         "model_state": unwrap_model(model).state_dict(),
         "optimizer_state": optimizer.state_dict(),
@@ -599,47 +581,6 @@ def _create_model(cfg, device, checkpoint_path=None, pretrained=None):
     return teacher
 
 
-def _create_phase2_components(cfg, device, teacher):
-    """创建 Phase 2 的数据、损失、优化器、调度器与 EMA。"""
-    _, val_loader, class_counts, class_names = create_dataloaders(
-        img_size=cfg["teacher_img_size"],
-        batch_size=cfg["teacher_batch_size"],
-        cloudy_oversample=False,
-        val_crop_pct=cfg["teacher_crop_pct"],
-    )
-    train_loader, _, _, _ = create_dataloaders(
-        img_size=cfg["teacher_img_size"],
-        batch_size=cfg["teacher_batch_size"],
-        cloudy_oversample=False,
-        sunny_oversample=True,
-        val_crop_pct=cfg["teacher_crop_pct"],
-    )
-
-    criterion = _create_classification_criterion(
-        cfg,
-        class_counts,
-        class_names,
-        device,
-        include_confusion_penalty=True,
-    )
-
-    optimizer = _create_teacher_optimizer(cfg, teacher, lr_scale=0.5)
-    scheduler = CosineAnnealingLR(
-        optimizer,
-        T_max=cfg["teacher_phase2_epochs"],
-    )
-    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.99993))
-    return (
-        train_loader,
-        val_loader,
-        class_counts,
-        class_names,
-        criterion,
-        optimizer,
-        scheduler,
-        ema,
-    )
-
 
 def _restore_teacher_training(
         backup,
@@ -677,25 +618,19 @@ def train_teacher(resume_path=None):
     """
     训练教师模型全流程：
 
-    Phase 1 (0-11):  标准采样 + CrossEntropy + MixUp + warmup
-    Phase 2 (12-19): sunny 过采样 + CrossEntropy + MixUp + 低 LR
+    单阶段 Cosine 训练：Warmup → Cosine(eta_min=5e-6)，全程 CE + MixUp + EMA。
+    无 DRW 过采样、无阶段分割，对齐 ConvNeXt 官方训练风格。
     """
     cfg = CONFIG
     device = torch.device(cfg["device"])
-    ckpt_dir, phase1_best, phase2_best = _get_phase_paths(cfg)
-    p1_epochs = cfg["teacher_phase1_epochs"]
-    p2_epochs = cfg["teacher_phase2_epochs"]
-    total = p1_epochs + p2_epochs
-    if cfg["teacher_epochs"] != total:
-        raise ValueError(
-            "teacher_epochs 必须等于 teacher_phase1_epochs + "
-            "teacher_phase2_epochs"
-        )
+    ckpt_dir = cfg["teacher_ckpt_dir"]
+    os.makedirs(ckpt_dir, exist_ok=True)
+    best_ckpt = os.path.join(ckpt_dir, "best.pth")
+    total = cfg["teacher_epochs"]
     mixup_alpha = cfg.get("mixup_alpha", 0.1)
     best_f1 = 0.0
     best_model_state = None
     start_epoch = 0
-    current_phase = "P1"
     resume_path = resume_path or cfg.get("teacher_resume_backup")
     backup = load_training_backup(
         resume_path,
@@ -715,14 +650,8 @@ def train_teacher(resume_path=None):
             raise RuntimeError("训练周期备份类别数与当前配置不一致")
         if backup.get("best_metric") != "val_ema_macro_f1":
             raise RuntimeError("训练周期备份的最佳指标口径与当前代码不一致")
-        if (
-            backup.get("phase1_epochs") != p1_epochs
-            or backup.get("phase2_epochs") != p2_epochs
-            or backup.get("total_epochs") != total
-        ):
-            raise RuntimeError(
-                "训练周期备份的 P1/P2 轮数与当前配置不一致"
-            )
+        if backup.get("total_epochs") != total:
+            raise RuntimeError("训练周期备份的轮数与当前配置不一致")
         if backup.get("training_config") != _teacher_resume_config(cfg):
             raise RuntimeError("训练周期备份的教师超参数与当前配置不一致")
 
@@ -733,11 +662,10 @@ def train_teacher(resume_path=None):
     use_grad_scaler = cfg.get("use_grad_scaler", False) and use_amp
     scaler = torch.amp.GradScaler('cuda') if use_grad_scaler else None
 
-    # ---- Phase 1: 数据 + 模型 + 损失 + 优化器 ----
+    # ---- 数据 + 模型 + 损失 + 优化器 ----
     train_loader, val_loader, class_counts, class_names = create_dataloaders(
         img_size=cfg["teacher_img_size"],
         batch_size=cfg["teacher_batch_size"],
-        cloudy_oversample=False,
         val_crop_pct=cfg["teacher_crop_pct"],
     )
     teacher = _create_model(
@@ -756,8 +684,8 @@ def train_teacher(resume_path=None):
 
     optimizer = _create_teacher_optimizer(cfg, teacher)
     warmup_ep = cfg.get("teacher_warmup_epochs", 2)
-    if not 0 <= warmup_ep < p1_epochs:
-        raise ValueError("teacher_warmup_epochs 必须在 [0, P1 epochs) 内")
+    if not 0 <= warmup_ep < total:
+        raise ValueError("teacher_warmup_epochs 必须在 [0, total epochs) 内")
     if warmup_ep > 0:
         warmup = LinearLR(
             optimizer,
@@ -767,7 +695,8 @@ def train_teacher(resume_path=None):
         )
         cosine = CosineAnnealingLR(
             optimizer,
-            T_max=p1_epochs - warmup_ep,
+            T_max=total - warmup_ep,
+            eta_min=5e-6,
         )
         scheduler = SequentialLR(
             optimizer,
@@ -775,33 +704,14 @@ def train_teacher(resume_path=None):
             milestones=[warmup_ep],
         )
     else:
-        scheduler = CosineAnnealingLR(optimizer, T_max=p1_epochs)
+        scheduler = CosineAnnealingLR(optimizer, T_max=total, eta_min=5e-6)
 
     ema = EMA(teacher, decay=cfg.get("ema_decay", 0.99993))
 
     if backup is not None:
-        current_phase = backup["phase"]
         start_epoch = int(backup["next_epoch_index"])
         best_f1 = float(backup["best_f1"])
         best_model_state = backup["best_model_state"]
-        if current_phase == "P1" and start_epoch > p1_epochs:
-            raise RuntimeError("P1 训练周期备份的 next_epoch 超出 P1 范围")
-        if current_phase == "P2" and start_epoch < p1_epochs:
-            raise RuntimeError("P2 训练周期备份的 next_epoch 早于 P2 起点")
-        if current_phase == "P2":
-            unwrap_model(teacher).load_state_dict(backup["model_state"])
-            (
-                train_loader,
-                val_loader,
-                class_counts,
-                class_names,
-                criterion,
-                optimizer,
-                scheduler,
-                ema,
-            ) = _create_phase2_components(cfg, device, teacher)
-        elif current_phase != "P1":
-            raise RuntimeError(f"未知教师训练阶段: {current_phase}")
 
         _restore_teacher_training(
             backup,
@@ -819,7 +729,7 @@ def train_teacher(resume_path=None):
         )
         print(
             f"已恢复教师训练周期备份: {resume_path} "
-            f"(phase={current_phase}, next_epoch={start_epoch + 1}, "
+            f"(next_epoch={start_epoch + 1}, "
             f"best_ema_f1={best_f1:.4f})"
         )
 
@@ -834,52 +744,19 @@ def train_teacher(resume_path=None):
     scaler_note = " + GradScaler" if use_grad_scaler else ""
     print(f"Using device: {device}")
     print(f"\n{'='*60}")
-    print(f"  Teacher Training: P1({p1_epochs} ep) → P2({p2_epochs} ep), {total} total")
+    print(f"  Teacher Training: {total} epochs, single-stage Cosine")
     print(f"{'='*60}")
     print(f"Classes: {class_names}")
     print(f"Class distribution: {dict(zip(class_names, class_counts.astype(int)))}")
     print(f"Train: {len(train_loader.dataset)}, Val: {len(val_loader.dataset)}")
     print(
-        f"P1 LR: backbone={cfg['teacher_lr']}, head={cfg['teacher_head_lr']}; "
-        f"P2 LR: backbone={cfg['teacher_lr'] * 0.5}, "
-        f"head={cfg['teacher_head_lr'] * 0.5}; "
+        f"LR: backbone={cfg['teacher_lr']}, head={cfg['teacher_head_lr']}; "
         f"MixUp α: {mixup_alpha}, AMP: {amp_name}{scaler_note}, "
         f"Warmup: {warmup_ep} ep\n"
     )
 
     # ---- 训练循环 ----
     for epoch in range(start_epoch, total):
-        # Phase 切换：训练后 40% 进入 Phase 2。
-        if epoch == p1_epochs and current_phase == "P1":
-            print(f"\nPhase 1 done. Best EMA F1: {best_f1:.4f}")
-            print(f"\n{'='*60}")
-            print(f"  Phase 2: Sunny Oversampling + Configured Classification Loss")
-            print(f"{'='*60}")
-
-            if best_model_state is None:
-                raise RuntimeError("P1 结束时没有可用的最佳模型权重")
-            _unwrap(teacher).load_state_dict(best_model_state)
-
-            (
-                train_loader,
-                val_loader,
-                class_counts,
-                class_names,
-                criterion,
-                optimizer,
-                scheduler,
-                ema,
-            ) = _create_phase2_components(cfg, device, teacher)
-            current_phase = "P2"
-
-            print(f"Train: {len(train_loader.dataset)}, Val: {len(val_loader.dataset)}")
-            print(
-                f"LR: backbone={cfg['teacher_lr'] * 0.5}, "
-                f"head={cfg['teacher_head_lr'] * 0.5}\n"
-            )
-
-        is_p2 = current_phase == "P2"
-        mode_tag = "P2" if is_p2 else "P1"
         epoch_label = epoch
 
         teacher.train()
@@ -895,7 +772,7 @@ def train_teacher(resume_path=None):
         backbone_lr = epoch_lrs["backbone"]
         head_lr = epoch_lrs["head"]
 
-        pbar = tqdm(train_loader, desc=f"{mode_tag} Epoch {epoch_label}/{total-1}")
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch_label}/{total-1}")
         for images, labels in pbar:
             images, labels = images.to(device), labels.to(device)
             # channels_last (NHWC): 减少 tensor core 访存，+10-20% 吞吐
@@ -1040,11 +917,10 @@ def train_teacher(resume_path=None):
         ema_val_f1 = ema_val_metrics["f1_macro"]
         if ema_val_f1 > best_f1:
             best_f1 = ema_val_f1
-            phase_best = phase2_best if is_p2 else phase1_best
             best_model_state = _capture_ema_model_state(teacher, ema)
             _save_best_state(
                 best_model_state,
-                [phase_best, cfg["teacher_ckpt"]],
+                [best_ckpt, cfg["teacher_ckpt"]],
                 best_f1,
             )
 
@@ -1056,7 +932,6 @@ def train_teacher(resume_path=None):
             scaler,
             ckpt_dir,
             epoch,
-            current_phase,
             best_f1,
             best_model_state,
             class_names,

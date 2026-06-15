@@ -114,9 +114,7 @@ CONFIG = {
     # ---- 教师模型 ----
     "teacher_model": "convnext_small.fb_in22k_ft_in1k_384",
     "teacher_pretrained": True,
-    "teacher_epochs": 20,           # 全流程总轮数（P1: 12 + P2: 8）
-    "teacher_phase1_epochs": 12,    # 前 60%：标准采样，学习通用表征
-    "teacher_phase2_epochs": 8,     # 后 40%：sunny 过采样，校准决策边界
+    "teacher_epochs": 20,           # 单阶段 Cosine 训练，无阶段分割
     "teacher_lr": 3e-5,
     "teacher_head_lr": 3e-4,
     "teacher_weight_decay": 2e-2,
@@ -152,7 +150,6 @@ CONFIG = {
     "training_backup_keep": 3,   # 完整训练周期备份保留数量（含优化器/EMA，文件较大）
     "teacher_resume_backup": None,  # e.g. results/checkpoints/teacher/teacher_backup_epoch_08.pth
     "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
-    "scheduler": "cosine",        # cosine / plateau
     "label_smoothing": 0.0,      # MixUp 已提供软标签正则，避免重复平滑
     "per_class_label_smoothing": {},  # 关闭：冲突标签上会进一步模糊类别边界
     "use_focal_loss": False,      # 六类均衡且存在标签冲突，避免放大难例/噪声

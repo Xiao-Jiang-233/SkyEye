@@ -26,7 +26,7 @@ MobileNetV4-Conv-Medium 256 (Student)
 CPU Inference (ONNX Runtime)
 ```
 
-Teacher/Student 统一使用 `AdaptiveAvgPool → Dropout(0.2) → Linear` 分类头。Teacher 共 20 轮（P1 12 + P2 8），LR warmup 2 轮，Phase 2 学习率减半并开启 sunny 过采样；蒸馏共 20 轮，LR warmup 2 轮，DKD（`T=4, α=1, β=8`）前 4 轮升权，并按 reduction `8/16/32` 对齐跨架构特征。
+Teacher/Student 统一使用 `AdaptiveAvgPool → Dropout(0.2) → Linear` 分类头。Teacher 单阶段 Cosine 20 轮，Warmup(2ep) → Cosine(18ep, eta_min=5e-6)，无 DRW 过采样、无阶段分割；蒸馏共 20 轮，LR warmup 2 轮，DKD（`T=4, α=1, β=8`）前 4 轮升权，并按 reduction `8/16/32` 对齐跨架构特征。
 
 训练本地 GPU 不限时，推理 CPU 总时限 70 分钟。
 
@@ -59,7 +59,7 @@ SkyEye/
 │   ├── weather_efficientnet.py    # EfficientNet 封装 + 中间层 hook
 │   └── distill_wrapper.py         # 软标签 + 特征蒸馏训练器
 ├── training/
-│   ├── train_teacher.py           # 教师训练 (CrossEntropy + MixUp + EMA + Sunny Oversampling)
+│   ├── train_teacher.py           # 教师训练 (CrossEntropy + MixUp + EMA + BF16)
 │   └── distill_student.py         # 知识蒸馏入口
 ├── inference/
 │   ├── export_onnx.py             # ONNX 导出 + 可选量化 + CPU 测速
@@ -79,12 +79,12 @@ SkyEye/
 
 ## 训练流程（本地不限时）
 
-| 阶段                      | 内容                                        | 预估耗时   |
-| ------------------------- | ------------------------------------------- | ---------- |
-| 1. Train Teacher          | ConvNeXt-Small@384, 20 epochs (P1 12 + P2 8) | 待实测      |
-| 2. Knowledge Distillation | ConvNeXt → MobileNetV4@256, 20 epochs         | 待实测      |
-| 3. ONNX Export            | FP32 ONNX；动态 INT8 默认关闭                | ~3 min     |
-| 4. CPU Inference          | ONNX Runtime CPUExecutionProvider           | <100ms/img |
+| 阶段                      | 内容                                              | 预估耗时     |
+| ------------------------- | ------------------------------------------------- | ------------ |
+| 1. Train Teacher          | ConvNeXt-Small@384, 单阶段 20 epochs              | 待实测       |
+| 2. Knowledge Distillation | ConvNeXt → MobileNetV4@256, 20 epochs             | 待实测       |
+| 3. ONNX Export            | FP32 ONNX（动态 INT8 默认关闭）                   | ~3 min       |
+| 4. CPU Inference          | ONNX Runtime CPUExecutionProvider                 | <100ms/img   |
 
 ### 训练监控（TensorBoard）
 

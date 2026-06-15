@@ -144,19 +144,17 @@ tensorboard --logdir results/tb_results/
 
 ### 教师模型优化组合
 
-训练分 2 阶段，共 20 epoch（P1: 12 + P2: 8），无 SAM。Teacher LR warmup 2 轮；P2 为最后 40%，开启 sunny 过采样并将学习率减半。
+单阶段 Cosine 训练，共 20 epoch，无 SAM。Teacher LR warmup 2 轮，Cosine 退火至 eta_min=5e-6。对齐 ConvNeXt 官方训练风格，无 DRW 过采样、无阶段分割。
 
 | 策略 | 参数 | 说明 |
 |---|---|---|
 | 分类头 | Dropout(0.2) → Linear | 直接连接骨干特征与 6 类输出 |
-| 分层学习率 | backbone=3e-5，head=3e-4 | 新初始化分类头使用 10× LR；P2 两者减半；norm/bias 不做 weight decay |
+| 分层学习率 | backbone=3e-5，head=3e-4 | 新初始化分类头使用 10× LR；norm/bias 不做 weight decay |
 | CrossEntropy | label smoothing=0 | 六类均衡；避免 Focal 放大冲突标签 |
 | MixUp | α=0.1 | 唯一软标签正则；消融实验最优 |
 | EMA | decay=0.99993 | 半衰期约 1.8-2.1 epoch；每轮仅验证 EMA 并选优 |
 | BF16 AMP | autocast + clip_grad | RTX 5070 原生支持，无需 GradScaler |
-| DRW 延迟过采样 | P2 阶段 sunny 2× | LDAM (NeurIPS 2019)，先学特征再校准边界；cloudy 过采样已关闭（精度低） |
 | Per-Class Label Smoothing | 关闭 | 避免与 MixUp 重复软化边界 |
-| ConfusionPenaltyLoss | 关闭 | 消融无稳定收益，避免与 sunny 过采样重复校正 |
 | Logit Adjustment | 关闭 | 独立 evaluation 无收益 |
 
 当前架构为 ConvNeXt-Small@384 → MobileNetV4-Medium@256，KD 特征按 reduction `8/16/32` 对齐。旧 EfficientNet Teacher/Student checkpoint 与训练备份均不兼容，必须重新训练。
@@ -188,7 +186,7 @@ tensorboard --logdir results/tb_results/
 - 训练周期备份格式为 v2，内嵌最佳权重、完整 EMA（含 BN buffers）、DataLoader 状态和 TensorBoard run id；旧版备份不兼容
 - ONNX 自动加载前必须通过 manifest 校验（checkpoint 哈希、类别、架构、输入尺寸）
 - `active_class_names` = `class_names` - `skip_classes`，推理/ONNX 构建必须用此而非 `class_names`（否则维度错位）
-- 教师模型最终保存到 `results/teacher_best.pth`（Phase 依赖文件在 `results/checkpoints/teacher/`）
+- 教师模型最终保存到 `results/teacher_best.pth`（训练周期备份在 `results/checkpoints/teacher/`）
 - **Windows**：PowerShell 命令（`Test-Path`、`Remove-Item` 等）需用 `PowerShell` 工具，不要通过 `Bash` 执行
 - **NotebookEdit**：`git checkout`/`git stash` 后需先重新 `Read` notebook，否则会报 "modified since read" 错误
 - **nn.Module 损失函数**：带 buffer 的损失（如 ConfusionPenaltyLoss）需 `.to(device)`，`register_buffer` 确保 buffer 随 module 移动
