@@ -101,7 +101,7 @@ CONFIG = {
     },
     # ImageFolder 按字母排序目录，class_names 必须与此一致，否则标签索引错位
     "class_names": sorted(["cloudy", "foggy", "rainy", "snowy", "sunny", "thundery", "other"]),
-    "skip_classes": ["other"],
+    "skip_classes": ["other", "foggy", "thundery"],
     # active_class_names = class_names - skip_classes，模型实际输出的类别（推理/偏差必须用这个）
     "teacher_img_size": 384,
     "student_img_size": 288,

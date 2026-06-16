@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-项目名：**SkyEye**，天气图片分类任务。`class_names` 共 7 类（6 核心天气类 + `other` 兜底类），当前训练 6 类（`skip_classes: ["other"]`）。
+项目名：**SkyEye**，天气图片分类任务。`class_names` 共 7 类（4 核心天气类 + 3 兜底类），当前训练 4 类（`skip_classes: ["other", "foggy", "thundery"]`）。
 dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练（补充数据集仅 ~700~1200 张，样本量不足）。
 技术方案：ConvNeXt-Small@384（教师）→ DKD + 多尺度特征蒸馏 → MobileNetV4-Conv-Medium@288（学生）→ ONNX FP32。
 比赛约束：GPU 训练 → CPU 推理，推理总时限 70 分钟（训练本地不限时）。评分 Macro F1 × 100，同分按推理速度排名。规则详见 [docs/competition-rules.md](docs/competition-rules.md) 和 [docs/competition-faq.md](docs/competition-faq.md)。
@@ -147,9 +147,9 @@ tensorboard --logdir results/tb_results/
 
 | 策略 | 参数 | 说明 |
 |---|---|---|
-| 分类头 | Dropout(0.2) → Linear | 直接连接骨干特征与 6 类输出 |
+| 分类头 | Dropout(0.2) → Linear | 直接连接骨干特征与 4 类输出 |
 | 分层学习率 | backbone=3e-5，head=3e-4 | 新初始化分类头使用 10× LR；norm/bias 不做 weight decay |
-| CrossEntropy | label smoothing=0 | 六类均衡；避免 Focal 放大冲突标签 |
+| CrossEntropy | label smoothing=0 | 四类均衡；避免 Focal 放大冲突标签 |
 | MixUp | α=0.1 | 唯一软标签正则；消融实验最优 |
 | EMA | decay=0.99993 | 半衰期约 1.8-2.1 epoch；每轮仅验证 EMA 并选优 |
 | BF16 AMP | autocast + clip_grad | RTX 5070 原生支持，无需 GradScaler |
@@ -163,8 +163,7 @@ tensorboard --logdir results/tb_results/
 ### 已知经验
 
 - **SAM 对该任务无效**：SAM rho=0.05 导致 Macro F1 从 0.8931 跌到 0.8744，sunny recall 和 cloudy precision 双降，训练时间翻倍。已移除
-- **cloudy↔sunny 仍是最大混淆对**：ConvNeXt-Small 下 sunny→cloudy 101（6.73%）、foggy→cloudy 112（7.47%）、rainy→cloudy 105（7.00%）。cloudy F1=0.7722，虽较 EfficientNet-B4（0.6877）大幅改善，仍是核心瓶颈
-- **thundery/snowy 几乎完美**：F1 > 0.97（thundery 0.9953, snowy 0.9775），特征鲜明
+- **cloudy↔sunny 仍是最大混淆对**（6 类训练历史数据）：cloudy F1=0.7722 为核心瓶颈；4 类任务下混淆模式待重新评估
 - **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm；每轮仅验证 EMA，并按 EMA Macro F1 选择最佳 checkpoint
 - **蒸馏训练指标口径**：训练侧记录 Objective/KD/Feature loss；验证侧记录同口径 loss + F1/Acc，最佳学生按 `Val Macro F1` 选择
 
