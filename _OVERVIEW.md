@@ -1,6 +1,6 @@
 # SkyEye — 天气图片分类
 
-基于 **ConvNeXt-Small@384 → 知识蒸馏 → MobileNetV4-Medium@256 → ONNX FP32** 的天气分类管线。
+基于 **ConvNeXt-Small@384 → 知识蒸馏 → MobileNetV4-Medium@288 → ONNX FP32** 的天气分类管线。
 
 ## 功能
 
@@ -21,7 +21,7 @@
 ```text
 ConvNeXt-Small 384 (Teacher)
     ↓ DKD (TCKD + NCKD) + 多尺度特征对齐
-MobileNetV4-Conv-Medium 256 (Student)
+MobileNetV4-Conv-Medium 288 (Student)
     ↓ ONNX Export (FP32)
 CPU Inference (ONNX Runtime)
 ```
@@ -81,8 +81,8 @@ SkyEye/
 
 | 阶段                      | 内容                                              | 预估耗时     |
 | ------------------------- | ------------------------------------------------- | ------------ |
-| 1. Train Teacher          | ConvNeXt-Small@384, 单阶段 20 epochs              | 待实测       |
-| 2. Knowledge Distillation | ConvNeXt → MobileNetV4@256, 20 epochs             | 待实测       |
+| 1. Train Teacher          | ConvNeXt-Small@384, 单阶段 20 epochs              | ~3.5h (Macro F1 0.9099) |
+| 2. Knowledge Distillation | ConvNeXt → MobileNetV4@288, 20 epochs             | 待实测       |
 | 3. ONNX Export            | FP32 ONNX（动态 INT8 默认关闭）                   | ~3 min       |
 | 4. CPU Inference          | ONNX Runtime CPUExecutionProvider                 | <100ms/img   |
 

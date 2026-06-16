@@ -6,9 +6,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 项目名：**SkyEye**，天气图片分类任务。`class_names` 共 7 类（6 核心天气类 + `other` 兜底类），当前训练 6 类（`skip_classes: ["other"]`）。
 dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练（补充数据集仅 ~700~1200 张，样本量不足）。
-技术方案：ConvNeXt-Small@384（教师）→ DKD + 多尺度特征蒸馏 → MobileNetV4-Conv-Medium@256（学生）→ ONNX FP32。
+技术方案：ConvNeXt-Small@384（教师）→ DKD + 多尺度特征蒸馏 → MobileNetV4-Conv-Medium@288（学生）→ ONNX FP32。
 比赛约束：GPU 训练 → CPU 推理，推理总时限 70 分钟（训练本地不限时）。评分 Macro F1 × 100，同分按推理速度排名。规则详见 [docs/competition-rules.md](docs/competition-rules.md) 和 [docs/competition-faq.md](docs/competition-faq.md)。
-历史 EfficientNet-B4 教师最优：**Macro F1 0.8735 / Acc 87.27%**（固定 15% Holdout、9000 张、无 Bias）。当前 ConvNeXt-Small 教师尚未训练，不能把该分数视为新架构结果。
+历史 EfficientNet-B4 教师最优：**Macro F1 0.8735 / Acc 87.27%**。ConvNeXt-Small@384 教师已完成训练：**Macro F1 0.9099 / Acc 90.99%**（固定 15% Holdout、9000 张、无 Bias），较 EfficientNet-B4 提升 **+0.0364**。
 设计文档：[docs/design-efficientnet-kd-pruning.md](docs/design-efficientnet-kd-pruning.md)
 
 ## 开发环境
@@ -156,15 +156,15 @@ tensorboard --logdir results/tb_results/
 | Per-Class Label Smoothing | 关闭 | 避免与 MixUp 重复软化边界 |
 | Logit Adjustment | 关闭 | 独立 evaluation 无收益 |
 
-当前架构为 ConvNeXt-Small@384 → MobileNetV4-Medium@256，KD 特征按 reduction `8/16/32` 对齐。旧 EfficientNet Teacher/Student checkpoint 与训练备份均不兼容，必须重新训练。
+当前架构为 ConvNeXt-Small@384 → MobileNetV4-Medium@288，KD 特征按 reduction `8/16/32` 对齐。旧 EfficientNet Teacher/Student checkpoint 与训练备份均不兼容，必须重新训练。
 
 学生训练共 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 8×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加权重 `0.1` 的多尺度特征 MSE。
 
 ### 已知经验
 
 - **SAM 对该任务无效**：SAM rho=0.05 导致 Macro F1 从 0.8931 跌到 0.8744，sunny recall 和 cloudy precision 双降，训练时间翻倍。已移除
-- **cloudy↔sunny 是最大混淆对**：sunny→cloudy 1350（13.5%），rainy→cloudy 1248（12.5%），foggy→cloudy 1231（12.3%）。cloudy 精度仅 0.6877，是核心瓶颈
-- **thundery/snowy 几乎完美**：F1 > 0.96，特征鲜明
+- **cloudy↔sunny 仍是最大混淆对**：ConvNeXt-Small 下 sunny→cloudy 101（6.73%）、foggy→cloudy 112（7.47%）、rainy→cloudy 105（7.00%）。cloudy F1=0.7722，虽较 EfficientNet-B4（0.6877）大幅改善，仍是核心瓶颈
+- **thundery/snowy 几乎完美**：F1 > 0.97（thundery 0.9953, snowy 0.9775），特征鲜明
 - **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm；每轮仅验证 EMA，并按 EMA Macro F1 选择最佳 checkpoint
 - **蒸馏训练指标口径**：训练侧记录 Objective/KD/Feature loss；验证侧记录同口径 loss + F1/Acc，最佳学生按 `Val Macro F1` 选择
 

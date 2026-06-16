@@ -6,6 +6,7 @@ import os
 import random
 import shutil
 import tempfile
+import time
 import zipfile
 import numpy as np
 import torch
@@ -234,13 +235,16 @@ def _scan_datasets_dir(datasets_root, target_classes, aliases):
     return entries
 
 
-def _get_data_roots():
+def _get_data_roots(verbose=True):
     """
     获取所有数据源（归一化后），支持 auto / 列表 / 向后兼容
 
     - "auto": 自动扫描 datasets/ 发现所有导入
     - list:  手动指定的数据源列表
     - 回退:  读取旧版 data_root 单路径
+
+    Args:
+        verbose: 是否打印自动发现详情（prepare_data 缓存命中时不打印）
 
     Returns:
         list[dict]: [{"path": ..., "class_map": {...}}, ...]
@@ -256,11 +260,12 @@ def _get_data_roots():
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "datasets",
         )
-        print("=" * 50)
-        print("Auto-discovering datasets in datasets/ ...")
-        print(f"  Target classes: {target}")
-        print(f"  Aliases: {aliases}")
-        print("=" * 50)
+        if verbose:
+            print("=" * 50)
+            print("Auto-discovering datasets in datasets/ ...")
+            print(f"  Target classes: {target}")
+            print(f"  Aliases: {aliases}")
+            print("=" * 50)
 
         entries = _scan_datasets_dir(datasets_root, target, aliases)
 
@@ -282,7 +287,8 @@ def _get_data_roots():
             _cleanup_resolved_sources(entries)
             raise
 
-        print(f"Auto-discovered {len(entries)} data source(s)\n")
+        if verbose:
+            print(f"Auto-discovered {len(entries)} data source(s)\n")
         return entries
 
     # --- 列表模式：手动指定 ---
@@ -290,6 +296,23 @@ def _get_data_roots():
         return [_normalize_entry(e) for e in raw]
 
     raise ValueError("config 中缺少 data_roots，请至少配置一个数据源路径")
+
+
+def _print_auto_discover_summary(entries):
+    """仅在真正重建缓存时打印数据源发现摘要（非缓存命中路径）。"""
+    sources = []
+    for entry in entries:
+        path = entry.get("path", "?")
+        class_map = entry.get("class_map", {})
+        name = os.path.basename(path)
+        if class_map:
+            alias_summary = ", ".join(
+                f"{s}→{t}" for s, t in sorted(class_map.items())
+            )
+            sources.append(f"{name} (class_map: {alias_summary})")
+        else:
+            sources.append(name)
+    print(f"[数据缓存] 重建数据缓存，数据源: {', '.join(sources)}")
 
 
 def _resolve_src_dir(entry):
@@ -712,7 +735,11 @@ def _adopt_legacy_cache(root, entries, manifest_spec):
 
 
 def _replace_cache_directory(build_root, destination):
-    """切换已验证缓存，失败时恢复原缓存。"""
+    """原子切换已验证缓存，失败时恢复原缓存。
+
+    Windows 兼容：使用 shutil.move 替代 os.replace，避免目录锁导致的 PermissionError。
+    先尝试快速 rename；失败后自动回退到 copytree 方案。
+    """
     backup = None
     if os.path.exists(destination):
         backup = f"{destination}.backup-{os.getpid()}"
@@ -720,22 +747,24 @@ def _replace_cache_directory(build_root, destination):
         while os.path.exists(backup):
             suffix += 1
             backup = f"{destination}.backup-{os.getpid()}-{suffix}"
-        os.replace(destination, backup)
+        shutil.move(destination, backup)
 
     try:
-        os.replace(build_root, destination)
+        # 优先 try rename（同磁盘原子操作，毫秒级）
+        # Windows 下偶尔因文件系统驱动锁住目标路径名而 PermissionError，
+        # 此时自动回退到 copytree + rmtree（无重命名，无锁冲突）
+        try:
+            os.rename(build_root, destination)
+        except OSError:
+            shutil.copytree(build_root, destination)
+            shutil.rmtree(build_root, ignore_errors=True)
     except Exception:
-        if backup is not None and not os.path.exists(destination):
-            os.replace(backup, destination)
+        if backup is not None and os.path.exists(backup) and not os.path.exists(destination):
+            shutil.move(backup, destination)
         raise
     else:
         if backup is not None:
-            try:
-                shutil.rmtree(backup)
-            except OSError as error:
-                print(
-                    f"[警告] 旧数据缓存清理失败，可稍后删除 {backup}: {error}"
-                )
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 def prepare_data():
@@ -765,7 +794,7 @@ def prepare_data():
     if _PREPARED_CACHE.get(dst) == config_key and os.path.isdir(dst):
         return dst
 
-    entries = _get_data_roots()
+    entries = _get_data_roots(verbose=False)
     build_root = None
     try:
         expected_manifest = _build_manifest_spec(entries)
@@ -782,6 +811,7 @@ def prepare_data():
             else:
                 if counts == current_manifest.get("class_counts"):
                     _PREPARED_CACHE[dst] = config_key
+                    print("[数据缓存] 校验通过，复用已有缓存")
                     return dst
                 print("[数据缓存] 类别数量变化，将重新构建")
         elif os.path.exists(dst):
@@ -798,6 +828,9 @@ def prepare_data():
             )
             print(f"[数据缓存] {reason}，将重新构建")
 
+        # --- 到达此处表示需要重建缓存 ---
+        # 此时才打印 auto-discover 详情（只在真正重建时显示）
+        _print_auto_discover_summary(entries)
         parent = os.path.dirname(dst)
         os.makedirs(parent, exist_ok=True)
         build_root = tempfile.mkdtemp(
