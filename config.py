@@ -144,6 +144,7 @@ CONFIG = {
     "amp_dtype": _AMP["amp_dtype"],           # auto: sm≥80→bfloat16, sm<80→float16
     "use_grad_scaler": _AMP["use_grad_scaler"],  # FP16 需要 GradScaler 防 underflow
     "use_tb": True,              # TensorBoard 日志（需 pip install tensorboard）
+    "log_interval": 100,         # 训练进度日志间隔（batch 数），减少控制台刷屏
     "num_workers": _auto_num_workers(),  # 自适应：Win→4, Linux→min(8, cpu//2)
     "prefetch_factor": 4,          # DataLoader 预取队列深度（默认 2），加大让 GPU 不等 CPU
     "use_channels_last": True,     # NHWC 内存格式 → tensor core 吞吐 +10-20%（仅 CUDA 生效）
