@@ -567,9 +567,8 @@ def train_teacher(resume_path=None):
         head_lr = epoch_lrs["head"]
 
         log_interval = cfg.get("log_interval", 1)
-        pbar = tqdm(train_loader, desc=f"Epoch {epoch_label}/{total-1}",
-                    miniters=log_interval)
-        for batch_idx, (images, labels) in enumerate(pbar):
+        total_batches = len(train_loader)
+        for batch_idx, (images, labels) in enumerate(train_loader):
             images = images.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)
             if cfg.get("use_channels_last") and device.type == "cuda":
@@ -607,10 +606,11 @@ def train_teacher(resume_path=None):
             ema.update(teacher)
             train_loss += loss.item()
             if batch_idx % log_interval == 0:
-                pbar.set_postfix({
-                    "loss": f"{loss.item():.4f}",
-                    "grad": f"{grad_norm_value:.3f}",
-                })
+                pct = batch_idx / total_batches * 100
+                print(f"  Teacher [{epoch_label+1}/{total}] "
+                      f"{batch_idx}/{total_batches} ({pct:.0f}%) "
+                      f"loss={loss.item():.4f} grad={grad_norm_value:.3f}",
+                      flush=True)
 
         scheduler.step()
 
