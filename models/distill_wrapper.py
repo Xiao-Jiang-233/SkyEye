@@ -211,6 +211,9 @@ class DistillationTrainer:
             "dkd_warmup_epochs",
             "kd_feature_weight",
             "kd_feature_reductions",
+            "feature_schedule",
+            "feature_warmup_epochs",
+            "feature_decay_epochs",
             "kd_lr",
             "kd_epochs",
             "teacher_model",
@@ -255,6 +258,37 @@ class DistillationTrainer:
         if warmup_epochs <= 0:
             return 1.0
         return min(max(epoch, 0) / warmup_epochs, 1.0)
+
+    def _feature_weight_scale(self, epoch):
+        """动态特征损失权重调度。
+
+        支持四种模式（cfg["feature_schedule"]）：
+          - "constant"      : 始终 1.0
+          - "warmup"        : 前 warmup_epochs 轮线性从 0 → 1
+          - "decay"         : 最后 decay_epochs 轮线性从 1 → 0
+          - "warmup_decay"  : warmup + decay 叠加
+        """
+        schedule = self.cfg.get("feature_schedule", "constant")
+        if schedule == "constant":
+            return 1.0
+
+        total = self.cfg["kd_epochs"]
+        scale = 1.0
+
+        if "warmup" in schedule:
+            wu = self.cfg.get("feature_warmup_epochs", 5)
+            if wu > 0:
+                scale = min(scale, max(epoch - 1, 0) / wu)
+
+        if "decay" in schedule:
+            de = self.cfg.get("feature_decay_epochs", 5)
+            if de > 0:
+                decay_start = total - de
+                if epoch > decay_start:
+                    decay_scale = max(0.0, (total - epoch) / de)
+                    scale = min(scale, decay_scale)
+
+        return scale
 
     def distillation_loss(
             self,
@@ -325,6 +359,9 @@ class DistillationTrainer:
         """
         单步蒸馏训练（自适应 AMP：bfloat16 或 float16 + GradScaler）
 
+        CE-only 模式（dkd_weight=0 且 kd_feature_weight=0）：跳过 Teacher forward，
+        仅用 CE loss 训练 Student。Feature weight 通过 _feature_weight_scale 动态调度。
+
         Returns:
             tuple: (total_loss, kd_loss, feat_loss, preds, grad_norm)
         """
@@ -337,41 +374,57 @@ class DistillationTrainer:
                 memory_format=torch.channels_last,
             )
 
-        # 获取 Teacher 输出（无梯度）
-        with torch.no_grad(), autocast(
-            self.device.type,
-            dtype=self.amp_dtype,
-            enabled=self.use_amp,
-        ):
-            teacher_logits, teacher_feats = self.teacher(
-                images,
-                return_features=True,
-            )
+        is_ce_only = (
+            self.cfg.get("dkd_weight", 1.0) == 0.0
+            and self.cfg.get("kd_feature_weight", 0.1) == 0.0
+        )
 
-        # 获取 Student 输出
         with autocast(
             self.device.type,
             dtype=self.amp_dtype,
             enabled=self.use_amp,
         ):
-            student_logits, student_feats = self.student(
-                student_images,
-                return_features=True,
-            )
-            teacher_feat_list, student_feat_list = self._aligned_features(
-                teacher_feats,
-                student_feats,
-            )
+            if is_ce_only:
+                # CE-only：不加载 Teacher，仅交叉熵
+                student_logits = self.student(student_images)
+                kd_loss = F.cross_entropy(
+                    student_logits, labels,
+                    label_smoothing=self.cfg["label_smoothing"],
+                )
+                feat_loss = torch.tensor(0.0, device=self.device)
+                total_loss = kd_loss
+            else:
+                # 获取 Teacher 输出（无梯度）
+                with torch.no_grad():
+                    teacher_logits, teacher_feats = self.teacher(
+                        images,
+                        return_features=True,
+                    )
 
-            # 组合损失
-            kd_loss = self.distillation_loss(
-                student_logits,
-                teacher_logits,
-                labels,
-                dkd_scale=self._dkd_scale(epoch),
-            )
-            feat_loss = self.feature_loss(student_feat_list, teacher_feat_list)
-            total_loss = kd_loss + self.cfg["kd_feature_weight"] * feat_loss
+                student_logits, student_feats = self.student(
+                    student_images,
+                    return_features=True,
+                )
+                teacher_feat_list, student_feat_list = self._aligned_features(
+                    teacher_feats,
+                    student_feats,
+                )
+
+                # 组合损失
+                kd_loss = self.distillation_loss(
+                    student_logits,
+                    teacher_logits,
+                    labels,
+                    dkd_scale=self._dkd_scale(epoch),
+                )
+                feat_loss = self.feature_loss(student_feat_list, teacher_feat_list)
+
+                # 动态 feature weight
+                feat_weight = (
+                    self.cfg["kd_feature_weight"]
+                    * self._feature_weight_scale(epoch)
+                )
+                total_loss = kd_loss + feat_weight * feat_loss
 
         # 反向传播
         optimizer.zero_grad(set_to_none=True)
@@ -418,6 +471,7 @@ class DistillationTrainer:
         """
         ckpt_dir = self.cfg.get("distill_ckpt_dir", "results/checkpoints/distill")
         os.makedirs(ckpt_dir, exist_ok=True)
+        best_ckpt_path = self.cfg.get("distilled_ckpt", "results/student_distilled_best.pth")
 
         # 优化器（student + projection layers）
         optimizer = optim.AdamW(
@@ -518,8 +572,9 @@ class DistillationTrainer:
                 f"best_f1={best_f1:.4f})"
             )
 
+        log_dir = self.cfg.get("distill_log_dir", "results/tb_results/distill")
         logger = TrainLogger(
-            log_dir="results/tb_results/distill",
+            log_dir=log_dir,
             use_tb=self.cfg["use_tb"],
             run_id=backup.get("log_run_id") if backup else None,
             purge_step=(start_epoch + 1) if backup else None,
@@ -572,7 +627,7 @@ class DistillationTrainer:
             scheduler.step()
 
             # --- Validate ---
-            val_metrics = self.evaluate(val_loader)
+            val_metrics = self.evaluate(val_loader, epoch=global_epoch)
             train_total = train_total_sum / train_samples
             train_kd = train_kd_sum / train_samples
             train_feature = train_feature_sum / train_samples
@@ -621,11 +676,13 @@ class DistillationTrainer:
                 f"foggy={confusion_rates['foggy']:.2%}"
             )
 
+            feat_w_scale = self._feature_weight_scale(global_epoch)
             logger.log_metrics("train", {
                 "Objective_Loss": train_total,
                 "DKD_CE_Loss": train_kd,
                 "DKD_Scale": dkd_scale,
                 "Feature_Loss": train_feature,
+                "Feature_Weight_Scale": feat_w_scale,
                 "Learning_Rate": epoch_lr,
                 "Grad_Norm_Mean": avg_grad_norm,
                 "Grad_Norm_Max": grad_norm_max,
@@ -663,7 +720,7 @@ class DistillationTrainer:
                 }
                 atomic_torch_save(
                     best_student_state,
-                    self.cfg["distilled_ckpt"],
+                    best_ckpt_path,
                 )
                 print(
                     "  Best distilled student saved! "
@@ -718,8 +775,11 @@ class DistillationTrainer:
         return self.student
 
     @torch.no_grad()
-    def evaluate(self, loader):
-        """一次师生前向返回 raw 指标与 raw 蒸馏损失。GPU 侧累计混淆矩阵。"""
+    def evaluate(self, loader, epoch=None):
+        """一次师生前向返回 raw 指标与 raw 蒸馏损失。GPU 侧累计混淆矩阵。
+
+        CE-only 模式：跳过 Teacher，仅 CE loss。
+        """
         self.teacher.eval()
         self.student.eval()
         self.proj_layers.eval()
@@ -733,6 +793,18 @@ class DistillationTrainer:
         kd_loss_sum = 0.0
         feature_loss_sum = 0.0
         total_samples = 0
+
+        is_ce_only = (
+            self.cfg.get("dkd_weight", 1.0) == 0.0
+            and self.cfg.get("kd_feature_weight", 0.1) == 0.0
+        )
+
+        # 动态 feature weight（与 train_step 口径一致）
+        _epoch = epoch or self.cfg["kd_epochs"]
+        feat_weight = (
+            self.cfg["kd_feature_weight"]
+            * self._feature_weight_scale(_epoch)
+        )
 
         for images, labels in loader:
             images = images.to(self.device, non_blocking=True)
@@ -748,31 +820,37 @@ class DistillationTrainer:
                 dtype=self.amp_dtype,
                 enabled=self.use_amp,
             ):
-                teacher_logits, teacher_feats = self.teacher(
-                    images,
-                    return_features=True,
-                )
-                student_logits, student_feats = self.student(
-                    student_images,
-                    return_features=True,
-                )
-                teacher_feat_list, student_feat_list = self._aligned_features(
-                    teacher_feats,
-                    student_feats,
-                )
-                kd_loss = self.distillation_loss(
-                    student_logits,
-                    teacher_logits,
-                    labels_device,
-                )
-                feat_loss = self.feature_loss(
-                    student_feat_list,
-                    teacher_feat_list,
-                )
-                total_loss = (
-                    kd_loss
-                    + self.cfg["kd_feature_weight"] * feat_loss
-                )
+                if is_ce_only:
+                    student_logits = self.student(student_images)
+                    kd_loss = F.cross_entropy(
+                        student_logits, labels_device,
+                        label_smoothing=self.cfg["label_smoothing"],
+                    )
+                    feat_loss = torch.tensor(0.0, device=self.device)
+                    total_loss = kd_loss
+                else:
+                    teacher_logits, teacher_feats = self.teacher(
+                        images,
+                        return_features=True,
+                    )
+                    student_logits, student_feats = self.student(
+                        student_images,
+                        return_features=True,
+                    )
+                    teacher_feat_list, student_feat_list = self._aligned_features(
+                        teacher_feats,
+                        student_feats,
+                    )
+                    kd_loss = self.distillation_loss(
+                        student_logits,
+                        teacher_logits,
+                        labels_device,
+                    )
+                    feat_loss = self.feature_loss(
+                        student_feat_list,
+                        teacher_feat_list,
+                    )
+                    total_loss = kd_loss + feat_weight * feat_loss
 
             batch_size = labels_device.size(0)
             total_loss_sum += total_loss.item() * batch_size
