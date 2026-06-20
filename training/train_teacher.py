@@ -566,8 +566,9 @@ def train_teacher(resume_path=None):
         backbone_lr = epoch_lrs["backbone"]
         head_lr = epoch_lrs["head"]
 
-        pbar = tqdm(train_loader, desc=f"Epoch {epoch_label}/{total-1}")
         log_interval = cfg.get("log_interval", 1)
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch_label}/{total-1}",
+                    miniters=log_interval)
         for batch_idx, (images, labels) in enumerate(pbar):
             images = images.to(device, non_blocking=True)
             labels = labels.to(device, non_blocking=True)

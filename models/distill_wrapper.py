@@ -596,8 +596,9 @@ class DistillationTrainer:
             grad_norm_steps = 0
             epoch_lr = optimizer.param_groups[0]["lr"]
 
-            pbar = tqdm(train_loader, desc=f"KD Epoch {global_epoch}/{self.cfg['kd_epochs']}")
             log_interval = self.cfg.get("log_interval", 1)
+            pbar = tqdm(train_loader, desc=f"KD Epoch {global_epoch}/{self.cfg['kd_epochs']}",
+                        miniters=log_interval)
             for batch_idx, (images, labels) in enumerate(pbar):
                 total, kd, feat, _preds, grad_norm = self.train_step(
                     images,
