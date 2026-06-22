@@ -14,7 +14,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.amp import autocast
 import os
 import numpy as np
-from tqdm import tqdm
+from tqdm.auto import tqdm
 
 from config import CONFIG
 from utils.checkpoint import (

@@ -18,7 +18,7 @@ import torch.optim as optim
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.amp import autocast
 import numpy as np
-from tqdm import tqdm
+from tqdm.auto import tqdm
 
 from config import CONFIG
 from models.weather_efficientnet import WeatherEfficientNet

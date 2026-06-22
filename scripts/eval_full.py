@@ -6,7 +6,7 @@
 用法：
     python scripts/eval_full.py                                    # raw 完整 holdout
     python scripts/eval_full.py --full                             # 全部 60k（含训练样本）
-    python scripts/eval_full.py results/student_best.pth --model efficientnet_b0
+    python scripts/eval_full.py results/checkpoints/distill/student_distilled_best.pth --model efficientnet_b0
 """
 import argparse
 import sys
@@ -17,7 +17,7 @@ import torch
 import numpy as np
 from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import ImageFolder
-from tqdm import tqdm
+from tqdm.auto import tqdm
 from sklearn.metrics import f1_score, classification_report, confusion_matrix
 
 from config import CONFIG
@@ -45,7 +45,7 @@ def main():
     )
     parser.add_argument(
         "--full", action="store_true",
-        help="在全部 60k 上评估（含训练样本，仅用于调试；默认仅在 15% holdout 上评估）",
+        help="在全部 60k 上评估（含训练样本，仅用于调试；默认仅在 15%% holdout 上评估）",
     )
     args = parser.parse_args()
 
