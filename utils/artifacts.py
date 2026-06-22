@@ -100,8 +100,8 @@ def validate_deployment_artifact(cfg, artifact_path, artifact_key):
     elif sha256_file(artifact_path) != artifact.get("sha256"):
         reasons.append(f"{artifact_key} 文件哈希与 manifest 不一致")
 
-    checkpoint_path = cfg.get("student_ckpt")
     source = manifest.get("source_checkpoint", {})
+    checkpoint_path = source.get("path") or cfg.get("distilled_ckpt")
     if checkpoint_path and os.path.isfile(checkpoint_path):
         if sha256_file(checkpoint_path) != source.get("sha256"):
             reasons.append("学生 checkpoint 已变化，ONNX 需要重新导出")

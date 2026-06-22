@@ -308,7 +308,7 @@ def benchmark_cpu(onnx_path=None, int8_path=None, warmup=20, runs=100):
 
 
 if __name__ == "__main__":
-    onnx_path = export_to_onnx(CONFIG["student_ckpt"])
+    onnx_path = export_to_onnx(CONFIG["distilled_ckpt"])
     int8_path = None
     if CONFIG.get("use_int8_quantization", False):
         int8_path = quantize_to_int8(onnx_path)

@@ -135,8 +135,6 @@ CONFIG = {
     "kd_lr": 3e-4,
     "kd_weight_decay": 1e-4,        # 蒸馏 AdamW 正则化
     "kd_lr_warmup_epochs": 2,       # Student LR warmup，占总轮数 10%
-    "student_ce_finetune_epochs": 5,  # 蒸馏后纯 CE 微调轮数
-    "student_ce_finetune_lr": 1e-5,   # 低学习率解除 Teacher 约束
     "grad_clip_max_norm": 1.0,       # 梯度裁剪阈值
 
 
@@ -172,7 +170,6 @@ CONFIG = {
     "teacher_ckpt": "results/teacher_best.pth",
     "distill_ckpt_dir": "results/checkpoints/distill",
     "distilled_ckpt": "results/checkpoints/distill/student_distilled_best.pth",
-    "student_ckpt": "results/student_best.pth",
     "onnx_path": "results/weather_model.onnx",
     "onnx_int8_path": "results/weather_model_int8.onnx",
     "onnx_manifest_path": "results/weather_model.manifest.json",
