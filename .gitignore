@@ -15,6 +15,8 @@ core.*
 
 # 模型权重
 *.pth
+*.onnx
+results/*.manifest.json
 
 # 搜索结果和日志
 results/bias_search_*.json
@@ -22,6 +24,9 @@ results/bias_search_*.txt
 
 # TensorBoard 事件文件
 results/tb_results/*/
+
+# CPU 测速结果（自动生成）
+results/benchmark_cpu_*.json
 
 # 本地消融实验产物
 results/experiments/
