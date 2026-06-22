@@ -58,7 +58,7 @@ def decoupled_kd_loss(
         labels,
         temperature=4.0,
         alpha=1.0,
-        beta=8.0):
+        beta=4.0):
     """计算 DKD：目标类蒸馏 TCKD + 非目标类蒸馏 NCKD。"""
     if temperature <= 0:
         raise ValueError("DKD temperature 必须大于 0")

@@ -158,7 +158,7 @@ tensorboard --logdir results/tb_results/
 
 当前架构为 ConvNeXt-Small@384 → MobileNetV4-Medium@288，KD 特征按 reduction `8/16/32` 对齐。旧 EfficientNet Teacher/Student checkpoint 与训练备份均不兼容，必须重新训练。
 
-学生训练共 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 8×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加权重 `0.1` 的多尺度特征 MSE。
+学生训练共 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 4×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加固定权重 `0.05` 的多尺度特征 MSE。
 
 ### 已知经验
 

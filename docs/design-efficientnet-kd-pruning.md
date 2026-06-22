@@ -109,7 +109,7 @@ Loss = CE(student, labels)
      + feature_weight × MSE(proj(feat_S), feat_T)
 ```
 
-参数：T=4, α=1, β=8, DKD warmup=4, feature_weight=0.1,
+参数：T=4, α=1, β=4, DKD warmup=4, feature_weight=0.05（constant），
 epochs=20, lr=3e-4, LR warmup=2
 
 ## 六、推理与导出
@@ -135,7 +135,7 @@ MobileNetV4-Medium@256 (.pth)
 | `ema_decay` | 0.99993 | 半衰期约 1.8-2.1 epoch；按 EMA Macro F1 选优 |
 | `dkd_temperature` | 4.0 | DKD 温度 |
 | `dkd_alpha` | 1.0 | TCKD 权重 |
-| `dkd_beta` | 8.0 | NCKD 权重 |
+| `dkd_beta` | 4.0 | NCKD 权重 |
 | `dkd_warmup_epochs` | 4 | 前 4 轮升权，保留 17 轮完整 DKD |
 | `label_smoothing` | 0.0 | |
 ## 八、预期与实际效果

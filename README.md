@@ -26,7 +26,7 @@ MobileNetV4-Conv-Medium 288 (Student)
 CPU Inference (ONNX Runtime)
 ```
 
-Teacher/Student 统一使用 `AdaptiveAvgPool → Dropout(0.2) → Linear` 分类头。Teacher 单阶段 Cosine 20 轮，Warmup(2ep) → Cosine(18ep, eta_min=5e-6)，无 DRW 过采样、无阶段分割；蒸馏共 20 轮，LR warmup 2 轮，DKD（`T=4, α=1, β=8`）前 4 轮升权，并按 reduction `8/16/32` 对齐跨架构特征。
+Teacher/Student 统一使用 `AdaptiveAvgPool → Dropout(0.2) → Linear` 分类头。Teacher 单阶段 Cosine 20 轮，Warmup(2ep) → Cosine(18ep, eta_min=5e-6)，无 DRW 过采样、无阶段分割；蒸馏共 20 轮，LR warmup 2 轮，DKD（`T=4, α=1, β=4`）前 4 轮升权，并以 `0.05` 的固定权重按 reduction `8/16/32` 对齐跨架构特征。
 
 训练本地 GPU 不限时，推理 CPU 总时限 70 分钟。
 

@@ -124,11 +124,12 @@ CONFIG = {
     "student_model": "mobilenetv4_conv_medium.e500_r256_in1k",
     "dkd_temperature": 4.0,
     "dkd_alpha": 1.0,                    # Target Class KD 权重
-    "dkd_beta": 8.0,                     # Non-Target Class KD 权重
+    "dkd_beta": 4.0,                     # Non-Target Class KD 权重（消融最优: Beta=4 → Macro F1=0.8644）
     "dkd_weight": 1.0,
     "dkd_ce_weight": 1.0,
     "dkd_warmup_epochs": 4,         # DKD 权重 0.25→0.5→0.75→1.0
-    "kd_feature_weight": 0.1,            # 中间层特征损失权重
+    "kd_feature_weight": 0.05,           # 中间层特征损失权重（消融最优: 0.05, T=4, Beta=4）
+    "feature_schedule": "constant",       # feature 权重调度: "constant" | "warmup" | "decay" | "warmup_decay"
     "kd_feature_reductions": [8, 16, 32],
     "kd_epochs": 20,
     "kd_lr": 3e-4,
