@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -18,6 +21,7 @@ from training.train_teacher import (
     _optimizer_scope_lrs,
     evaluate,
 )
+from training.distill_student import fine_tune_student_ce
 
 
 class ModelHeadTests(unittest.TestCase):
@@ -241,6 +245,13 @@ class TrainingTimelineTests(unittest.TestCase):
         self.assertEqual(CONFIG["kd_epochs"], 20)
         self.assertEqual(CONFIG["kd_lr_warmup_epochs"], 2)
         self.assertEqual(CONFIG["dkd_warmup_epochs"], 4)
+        self.assertEqual(CONFIG["student_ce_finetune_epochs"], 5)
+        self.assertEqual(CONFIG["student_ce_finetune_lr"], 1e-5)
+        self.assertEqual(
+            CONFIG["distilled_ckpt"],
+            "results/checkpoints/distill/student_distilled_best.pth",
+        )
+        self.assertEqual(CONFIG["student_ckpt"], "results/student_best.pth")
         self.assertLess(
             CONFIG["kd_lr_warmup_epochs"],
             CONFIG["kd_epochs"],
@@ -249,6 +260,75 @@ class TrainingTimelineTests(unittest.TestCase):
             CONFIG["dkd_warmup_epochs"],
             CONFIG["kd_epochs"],
         )
+
+
+class StudentCEFineTuneTests(unittest.TestCase):
+    def test_lower_ce_scores_preserve_distilled_baseline(self):
+        model = nn.Linear(2, 2)
+        baseline_state = {
+            name: value.detach().clone()
+            for name, value in model.state_dict().items()
+        }
+        loader = DataLoader(
+            TensorDataset(
+                torch.tensor([[1.0, 0.0], [0.0, 1.0]]),
+                torch.tensor([0, 1]),
+            ),
+            batch_size=2,
+        )
+        baseline_metrics = {
+            "f1_macro": 0.8,
+            "accuracy": 80.0,
+            "objective_loss": 0.5,
+        }
+        lower_metrics = {
+            "f1_macro": 0.7,
+            "accuracy": 70.0,
+            "objective_loss": 0.6,
+        }
+
+        with TemporaryDirectory() as temp_dir:
+            distilled_path = Path(temp_dir) / "distilled.pth"
+            final_path = Path(temp_dir) / "student_best.pth"
+            torch.save(baseline_state, distilled_path)
+            cfg = {
+                "distilled_ckpt": str(distilled_path),
+                "student_ckpt": str(final_path),
+                "student_ce_finetune_epochs": 2,
+                "student_ce_finetune_lr": 1e-3,
+                "kd_weight_decay": 0.0,
+                "fp16": False,
+                "use_grad_scaler": False,
+                "use_channels_last": False,
+                "grad_clip_max_norm": 1.0,
+                "use_tb": False,
+                "log_interval": 1,
+            }
+            with patch(
+                "training.distill_student.evaluate",
+                side_effect=[
+                    baseline_metrics,
+                    lower_metrics,
+                    lower_metrics,
+                ],
+            ):
+                fine_tune_student_ce(
+                    model,
+                    loader,
+                    loader,
+                    torch.device("cpu"),
+                    ["a", "b"],
+                    cfg,
+                )
+
+            final_state = torch.load(
+                final_path,
+                map_location="cpu",
+                weights_only=True,
+            )
+            for name, expected in baseline_state.items():
+                torch.testing.assert_close(model.state_dict()[name], expected)
+                torch.testing.assert_close(final_state[name], expected)
 
 
 class TeacherLossStrategyTests(unittest.TestCase):

@@ -6,7 +6,7 @@
 用法：
     python scripts/eval_full.py                                    # raw 完整 holdout
     python scripts/eval_full.py --full                             # 全部 60k（含训练样本）
-    python scripts/eval_full.py results/student_distilled_best.pth --model efficientnet_b0
+    python scripts/eval_full.py results/student_best.pth --model efficientnet_b0
 """
 import argparse
 import sys
@@ -119,7 +119,12 @@ def main():
     all_preds, all_labels = [], []
 
     with torch.no_grad():
-        for images, labels in tqdm(loader, desc="Evaluating"):
+        for images, labels in tqdm(
+            loader,
+            desc="Evaluating",
+            miniters=CONFIG.get("log_interval", 1),
+            maxinterval=CONFIG.get("progress_max_interval", float("inf")),
+        ):
             images = images.to(device)
             logits = model(images)
             preds = logits.argmax(dim=1).cpu().numpy()

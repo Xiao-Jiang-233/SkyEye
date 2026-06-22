@@ -135,6 +135,8 @@ CONFIG = {
     "kd_lr": 3e-4,
     "kd_weight_decay": 1e-4,        # 蒸馏 AdamW 正则化
     "kd_lr_warmup_epochs": 2,       # Student LR warmup，占总轮数 10%
+    "student_ce_finetune_epochs": 5,  # 蒸馏后纯 CE 微调轮数
+    "student_ce_finetune_lr": 1e-5,   # 低学习率解除 Teacher 约束
     "grad_clip_max_norm": 1.0,       # 梯度裁剪阈值
 
 
@@ -145,7 +147,8 @@ CONFIG = {
     "amp_dtype": _AMP["amp_dtype"],           # auto: sm≥80→bfloat16, sm<80→float16
     "use_grad_scaler": _AMP["use_grad_scaler"],  # FP16 需要 GradScaler 防 underflow
     "use_tb": True,              # TensorBoard 日志（需 pip install tensorboard）
-    "log_interval": 100,         # 训练进度日志间隔（batch 数），减少控制台刷屏
+    "log_interval": 50,          # 训练进度条刷新间隔（batch 数）
+    "progress_max_interval": float("inf"),  # 禁止 tqdm 按默认 10 秒强制刷新
     "num_workers": _auto_num_workers(),  # 自适应：Win→4, Linux→min(8, cpu//2)
     "prefetch_factor": 4,          # DataLoader 预取队列深度（默认 2），加大让 GPU 不等 CPU
     "use_channels_last": True,     # NHWC 内存格式 → tensor core 吞吐 +10-20%（仅 CUDA 生效）
@@ -168,7 +171,8 @@ CONFIG = {
     "teacher_ckpt_dir": "results/checkpoints/teacher",
     "teacher_ckpt": "results/teacher_best.pth",
     "distill_ckpt_dir": "results/checkpoints/distill",
-    "distilled_ckpt": "results/student_distilled_best.pth",
+    "distilled_ckpt": "results/checkpoints/distill/student_distilled_best.pth",
+    "student_ckpt": "results/student_best.pth",
     "onnx_path": "results/weather_model.onnx",
     "onnx_int8_path": "results/weather_model_int8.onnx",
     "onnx_manifest_path": "results/weather_model.manifest.json",

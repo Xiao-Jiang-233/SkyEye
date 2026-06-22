@@ -110,7 +110,7 @@ Loss = CE(student, labels)
 ```
 
 参数：T=4, α=1, β=4, DKD warmup=4, feature_weight=0.05（constant），
-epochs=20, lr=3e-4, LR warmup=2
+epochs=20, lr=3e-4, LR warmup=2；随后纯 CE 微调 5 epoch, lr=1e-5
 
 ## 六、推理与导出
 

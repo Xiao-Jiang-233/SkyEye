@@ -100,7 +100,7 @@ def validate_deployment_artifact(cfg, artifact_path, artifact_key):
     elif sha256_file(artifact_path) != artifact.get("sha256"):
         reasons.append(f"{artifact_key} 文件哈希与 manifest 不一致")
 
-    checkpoint_path = cfg.get("distilled_ckpt")
+    checkpoint_path = cfg.get("student_ckpt")
     source = manifest.get("source_checkpoint", {})
     if checkpoint_path and os.path.isfile(checkpoint_path):
         if sha256_file(checkpoint_path) != source.get("sha256"):

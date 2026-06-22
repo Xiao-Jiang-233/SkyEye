@@ -155,7 +155,7 @@ def load_model(model_path=None, device=None):
     # 3) PyTorch 回退（显式路径或 ONNX 不存在时）
     from models.weather_efficientnet import WeatherEfficientNet
 
-    model_path = model_path or cfg["distilled_ckpt"]
+    model_path = model_path or cfg["student_ckpt"]
     if not os.path.isfile(model_path):
         detail = (
             f"；ONNX 校验失败: {'; '.join(invalid_onnx_reasons)}"

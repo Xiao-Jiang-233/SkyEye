@@ -60,7 +60,7 @@ SkyEye/
 │   └── distill_wrapper.py         # 软标签 + 特征蒸馏训练器
 ├── training/
 │   ├── train_teacher.py           # 教师训练 (CrossEntropy + MixUp + EMA + BF16)
-│   └── distill_student.py         # 知识蒸馏入口
+│   └── distill_student.py         # 知识蒸馏 + 纯 CE 微调入口
 ├── inference/
 │   ├── export_onnx.py             # ONNX 导出 + 可选量化 + CPU 测速
 │   └── infer.py                   # 单张/批量推理
@@ -82,7 +82,7 @@ SkyEye/
 | 阶段                      | 内容                                              | 预估耗时     |
 | ------------------------- | ------------------------------------------------- | ------------ |
 | 1. Train Teacher          | ConvNeXt-Small@384, 单阶段 20 epochs              | ~3.5h (Macro F1 0.9099) |
-| 2. Knowledge Distillation | ConvNeXt → MobileNetV4@288, 20 epochs             | 待实测       |
+| 2. Distillation + CE Fine-tune | ConvNeXt → MobileNetV4@288, 20 epoch KD + 5 epoch CE | 待实测       |
 | 3. ONNX Export            | FP32 ONNX（动态 INT8 默认关闭）                   | ~3 min       |
 | 4. CPU Inference          | ONNX Runtime CPUExecutionProvider                 | <100ms/img   |
 

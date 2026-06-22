@@ -1,0 +1,27 @@
+{
+  "artifacts": {
+    "fp32": {
+      "path": "e:\\ai_coding\\SkyEye\\results\\weather_model.onnx",
+      "sha256": "6ff0e0b412cd62c1aafbea74346c05fa76c2282a6be3608fddc653df1b05db78",
+      "size": 28734505
+    }
+  },
+  "deployment": {
+    "class_names": [
+      "cloudy",
+      "rainy",
+      "snowy",
+      "sunny"
+    ],
+    "crop_pct": 0.95,
+    "img_size": 288,
+    "model_name": "mobilenetv4_conv_medium.e500_r256_in1k",
+    "num_classes": 4
+  },
+  "schema_version": 2,
+  "source_checkpoint": {
+    "path": "e:\\ai_coding\\SkyEye\\results\\student_best.pth",
+    "sha256": "a7cfae9fdabe96bbec8f2918eceb604331b3c3fb6a4d0cb229036d298c067715",
+    "size": 34179969
+  }
+}

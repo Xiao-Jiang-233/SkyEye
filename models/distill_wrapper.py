@@ -471,7 +471,10 @@ class DistillationTrainer:
         """
         ckpt_dir = self.cfg.get("distill_ckpt_dir", "results/checkpoints/distill")
         os.makedirs(ckpt_dir, exist_ok=True)
-        best_ckpt_path = self.cfg.get("distilled_ckpt", "results/student_distilled_best.pth")
+        best_ckpt_path = self.cfg.get(
+            "distilled_ckpt",
+            "results/checkpoints/distill/student_distilled_best.pth",
+        )
 
         # 优化器（student + projection layers）
         optimizer = optim.AdamW(
@@ -597,8 +600,16 @@ class DistillationTrainer:
             epoch_lr = optimizer.param_groups[0]["lr"]
 
             log_interval = self.cfg.get("log_interval", 1)
-            total_batches = len(train_loader)
-            for batch_idx, (images, labels) in enumerate(train_loader):
+            pbar = tqdm(
+                train_loader,
+                desc=f"KD Epoch {global_epoch}/{self.cfg['kd_epochs']}",
+                miniters=log_interval,
+                maxinterval=self.cfg.get(
+                    "progress_max_interval",
+                    float("inf"),
+                ),
+            )
+            for batch_idx, (images, labels) in enumerate(pbar):
                 total, kd, feat, _preds, grad_norm = self.train_step(
                     images,
                     labels,
@@ -619,11 +630,12 @@ class DistillationTrainer:
                 grad_norm_steps += 1
 
                 if batch_idx % log_interval == 0:
-                    pct = batch_idx / total_batches * 100
-                    print(f"  KD [{global_epoch}/{self.cfg['kd_epochs']}] "
-                          f"{batch_idx}/{total_batches} ({pct:.0f}%) "
-                          f"total={total:.4f} kd={kd:.4f} feat={feat:.4f} grad={grad_norm:.3f}",
-                          flush=True)
+                    pbar.set_postfix({
+                        "total": f"{total:.4f}",
+                        "kd": f"{kd:.4f}",
+                        "feat": f"{feat:.4f}",
+                        "grad": f"{grad_norm:.3f}",
+                    })
 
             scheduler.step()
 
