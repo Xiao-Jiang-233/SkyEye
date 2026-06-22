@@ -21,7 +21,7 @@ dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练
 - 开发方式：纯模块化 `.py` 文件，`main.ipynb` 作为 Jupyter 入口
 - 模块结构：`config.py`（超参数）→ `data/`（加载+增强）→ `models/`（timm骨干封装+蒸馏）→ `training/`（教师训练+蒸馏）→ `inference/`（ONNX导出+CPU推理）→ `utils/`（指标+日志）
 - **Windows 特别说明**：
-  - `num_workers` 自动设为 2（`config.py` 检测 `sys.platform`），避免 multiprocessing spawn 卡死
+  - `num_workers` 自动设为 6（`config.py` 检测 `sys.platform`），避免 multiprocessing spawn 卡死（32 线程 CPU：6×4 OMP=24 线程）
   - `pin_memory` 自动检测 CUDA 可用性
   - 混合精度（BF16）仅在 CUDA 上生效，CPU 上自动跳过
   - 数据集路径通过 `config.py` 中的 `data_roots: "auto"` 自动发现
@@ -29,20 +29,22 @@ dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练
 
 ## 目录结构
 
-| 路径                     | 用途                                                                           |
-| ------------------------ | ------------------------------------------------------------------------------ |
-| `main.ipynb`             | Jupyter Notebook 入口，按阶段调用各 .py 模块                                   |
-| `scripts/eval_full.py`   | 模型评估脚本（默认完整 holdout evaluation）                                    |
-| `datasets/`              | 导入的数据集，**只读**，通过 `prepare_data()` 复制到可写目录                   |
-| `results/`               | 训练结果和模型检查点存放处                                                     |
-| `results/checkpoints/`   | 完整训练周期备份（默认保留最近 3 个，可用于中断续训）                           |
-| `results/tb_results/`    | TensorBoard 日志存放处                                                         |
-| `_OVERVIEW.md`           | 项目介绍，**从 README.md 自动同步**，请勿手动编辑，修改 README.md 后 pull 即可 |
-| `docs/接口文档.md`                        | 模块 API 接口文档                                                              |
-| `docs/design-efficientnet-kd-pruning.md`  | 技术方案设计文档                                                               |
-| `docs/competition-rules.md`               | 比赛规则文件                                                                   |
-| `docs/competition-faq.md`                 | 比赛 FAQ                                                                       |
-| `app_spec.yml`                            | 定义模型输入输出，用于部署服务（待创建）                                       |
+| 路径                                           | 用途                                                                           |
+| ---------------------------------------------- | ------------------------------------------------------------------------------ |
+| `main.ipynb`                                   | Jupyter Notebook 入口，按阶段调用各 .py 模块                                   |
+| `scripts/eval_full.py`                         | 模型评估脚本（默认完整 holdout evaluation）                                    |
+| `scripts/benchmark_cpu_holdout.py`              | CPU 受限环境 ONNX 端到端测速 + 推理评估（支持 2 核/8G 内存限制）               |
+| `tests/`                                       | 单元测试（teacher_loss / artifacts / cpu_benchmark）                           |
+| `datasets/`                                    | 导入的数据集，**只读**，通过 `prepare_data()` 复制到可写目录                   |
+| `results/`                                     | 训练结果和模型检查点存放处                                                     |
+| `results/checkpoints/`                         | 完整训练周期备份（默认保留最近 3 个，可用于中断续训）                           |
+| `results/tb_results/`                          | TensorBoard 日志存放处                                                         |
+| `_OVERVIEW.md`                                 | 项目介绍，**从 README.md 自动同步**，请勿手动编辑，修改 README.md 后 pull 即可 |
+| `docs/接口文档.md`                             | 模块 API 接口文档                                                              |
+| `docs/design-efficientnet-kd-pruning.md`       | 技术方案设计文档                                                               |
+| `docs/competition-rules.md`                    | 比赛规则文件                                                                   |
+| `docs/competition-faq.md`                      | 比赛 FAQ                                                                       |
+| `app_spec.yml`                                 | 定义模型输入输出，用于部署服务（待创建）                                       |
 
 ## 已导入的数据集
 
@@ -137,6 +139,12 @@ python scripts/eval_full.py --full
 
 # TensorBoard 可视化
 tensorboard --logdir results/tb_results/
+
+# CPU 受限环境 benchmark（2 核/8G，折算到 2.6 GHz）
+python scripts/benchmark_cpu_holdout.py --cores 2 --memory-gb 8 --target-ghz 2.6
+
+# 运行测试
+python -m pytest tests/ -v
 ```
 
 ## 训练策略
@@ -158,7 +166,7 @@ tensorboard --logdir results/tb_results/
 
 当前架构为 ConvNeXt-Small@384 → MobileNetV4-Medium@256，KD 特征按 reduction `8/16/32` 对齐。旧 EfficientNet Teacher/Student checkpoint 与训练备份均不兼容，必须重新训练。
 
-学生先蒸馏 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 4×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加固定权重 `0.05` 的多尺度特征 MSE。随后从最佳蒸馏权重以 `1e-5` 学习率进行 5 轮纯 CE 微调（无 MixUp、无 label smoothing），最终按全程 Val Macro F1 选优。
+学生先蒸馏 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 4×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加固定权重 `0.05` 的多尺度特征 MSE。最佳学生按 Val Macro F1 选择。
 
 ### 已知经验
 
@@ -167,6 +175,7 @@ tensorboard --logdir results/tb_results/
 - **thundery/snowy 几乎完美**：F1 > 0.96，特征鲜明
 - **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm；每轮仅验证 EMA，并按 EMA Macro F1 选择最佳 checkpoint
 - **蒸馏训练指标口径**：训练侧记录 Objective/KD/Feature loss；验证侧记录同口径 loss + F1/Acc，最佳学生按 `Val Macro F1` 选择
+- **教师直接部署不可行**：ConvNeXt-Small@384 ONNX 188MB，CPU 推理 86.6ms/张（22× slower than student），60k 测试集约需 87 分钟，超比赛 70 分钟限制。蒸馏到 MobileNetV4-Medium@288（27MB / 3.95ms）是必须的
 
 ## 注意事项
 
@@ -186,7 +195,7 @@ tensorboard --logdir results/tb_results/
 - ONNX 自动加载前必须通过 manifest 校验（checkpoint 哈希、类别、架构、输入尺寸）
 - `active_class_names` = `class_names` - `skip_classes`，推理/ONNX 构建必须用此而非 `class_names`（否则维度错位）
 - 教师模型最终保存到 `results/teacher_best.pth`（训练周期备份在 `results/checkpoints/teacher/`）
-- 学生蒸馏中间最优保存到 `results/checkpoints/distill/student_distilled_best.pth`，蒸馏与 CE 微调全局最优保存到 `results/student_best.pth`
+- 学生蒸馏最优保存到 `results/checkpoints/distill/student_distilled_best.pth`
 - **Windows**：PowerShell 命令（`Test-Path`、`Remove-Item` 等）需用 `PowerShell` 工具，不要通过 `Bash` 执行
 - **NotebookEdit**：`git checkout`/`git stash` 后需先重新 `Read` notebook，否则会报 "modified since read" 错误
 - **nn.Module 损失函数**：带 buffer 的损失需 `.to(device)`，`register_buffer` 确保 buffer 随 module 移动

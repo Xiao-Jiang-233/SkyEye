@@ -60,7 +60,7 @@ SkyEye/
 │   └── distill_wrapper.py         # 软标签 + 特征蒸馏训练器
 ├── training/
 │   ├── train_teacher.py           # 教师训练 (CrossEntropy + MixUp + EMA + BF16)
-│   └── distill_student.py         # 知识蒸馏 + 纯 CE 微调入口
+│   └── distill_student.py         # 知识蒸馏入口
 ├── inference/
 │   ├── export_onnx.py             # ONNX 导出 + 可选量化 + CPU 测速
 │   └── infer.py                   # 单张/批量推理
