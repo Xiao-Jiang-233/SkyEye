@@ -14,7 +14,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.amp import autocast
 import os
 import numpy as np
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 from config import CONFIG
 from utils.checkpoint import (
@@ -229,19 +229,6 @@ class DistillationTrainer:
         )
         return {key: self.cfg.get(key) for key in keys}
 
-    def _student_images(self, teacher_images):
-        """从同一增强视野生成 Student 分辨率输入。"""
-        target_size = self.cfg["student_img_size"]
-        if teacher_images.shape[-2:] == (target_size, target_size):
-            return teacher_images
-        return F.interpolate(
-            teacher_images,
-            size=(target_size, target_size),
-            mode="bicubic",
-            align_corners=False,
-            antialias=True,
-        )
-
     def _aligned_features(self, teacher_feats, student_feats):
         teacher_list = []
         student_list = []
@@ -367,12 +354,8 @@ class DistillationTrainer:
         """
         images = images.to(self.device, non_blocking=True)
         labels = labels.to(self.device, non_blocking=True)
-        student_images = self._student_images(images)
         if self.cfg.get("use_channels_last") and self.device.type == "cuda":
             images = images.to(memory_format=torch.channels_last)
-            student_images = student_images.to(
-                memory_format=torch.channels_last,
-            )
 
         is_ce_only = (
             self.cfg.get("dkd_weight", 1.0) == 0.0
@@ -386,7 +369,7 @@ class DistillationTrainer:
         ):
             if is_ce_only:
                 # CE-only：不加载 Teacher，仅交叉熵
-                student_logits = self.student(student_images)
+                student_logits = self.student(images)
                 kd_loss = F.cross_entropy(
                     student_logits, labels,
                     label_smoothing=self.cfg["label_smoothing"],
@@ -402,7 +385,7 @@ class DistillationTrainer:
                     )
 
                 student_logits, student_feats = self.student(
-                    student_images,
+                    images,
                     return_features=True,
                 )
                 teacher_feat_list, student_feat_list = self._aligned_features(
@@ -473,7 +456,7 @@ class DistillationTrainer:
         os.makedirs(ckpt_dir, exist_ok=True)
         best_ckpt_path = self.cfg.get(
             "distilled_ckpt",
-            "results/checkpoints/distill/student_distilled_best.pth",
+            "results/student_best.pth",
         )
 
         # 优化器（student + projection layers）
@@ -780,12 +763,20 @@ class DistillationTrainer:
 
         logger.close()
 
-        # 加载最佳权重
+        # 加载最佳权重到 CPU，释放 GPU 显存
         if best_student_state is None:
             raise RuntimeError("蒸馏训练结束但未产生最佳学生权重")
         s = unwrap_model(self.student)
         s.load_state_dict(best_student_state)
-        return self.student
+        s = s.cpu()
+
+        # 显式释放蒸馏过程中占用的 GPU 资源
+        del self.teacher, self.proj_layers, optimizer, scheduler, best_student_state
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+            print("  GPU 显存已释放")
+
+        return s
 
     @torch.no_grad()
     def evaluate(self, loader, epoch=None):
@@ -821,12 +812,8 @@ class DistillationTrainer:
 
         for images, labels in loader:
             images = images.to(self.device, non_blocking=True)
-            student_images = self._student_images(images)
             if self.cfg.get("use_channels_last") and self.device.type == "cuda":
                 images = images.to(memory_format=torch.channels_last)
-                student_images = student_images.to(
-                    memory_format=torch.channels_last,
-                )
             labels_device = labels.to(self.device, non_blocking=True)
             with autocast(
                 self.device.type,
@@ -834,7 +821,7 @@ class DistillationTrainer:
                 enabled=self.use_amp,
             ):
                 if is_ce_only:
-                    student_logits = self.student(student_images)
+                    student_logits = self.student(images)
                     kd_loss = F.cross_entropy(
                         student_logits, labels_device,
                         label_smoothing=self.cfg["label_smoothing"],
@@ -847,7 +834,7 @@ class DistillationTrainer:
                         return_features=True,
                     )
                     student_logits, student_feats = self.student(
-                        student_images,
+                        images,
                         return_features=True,
                     )
                     teacher_feat_list, student_feat_list = self._aligned_features(
