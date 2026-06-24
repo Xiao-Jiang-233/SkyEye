@@ -4,12 +4,11 @@ This file provides guidance to AI coding assistants (Claude Code / Codex) when w
 
 ## 项目概述
 
-项目名：**SkyEye**，天气图片分类任务。`class_names` 共 7 类（4 核心天气类 + 3 兜底类），当前训练 4 类（`skip_classes: ["other", "foggy", "thundery"]`）。
-dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练（补充数据集仅 ~700~1200 张，样本量不足）。
-技术方案：ConvNeXt-Small@384（教师）→ DKD + 多尺度特征蒸馏 → MobileNetV4-Conv-Medium@288（学生）→ ONNX FP32。
+项目名：**SkyEye**，天气图片分类任务。`class_names` 共 5 类，当前训练 4 类（`skip_classes: ["other"]`）。
+不在 class_names 中的类别自动跳过，不加载不更名。
+技术方案：ConvNeXt V2 Base@384（教师）→ DKD + 多尺度特征蒸馏 → ConvNeXt V2 Tiny@384（学生）→ ONNX FP32。
 比赛约束：GPU 训练 → CPU 推理，推理总时限 70 分钟（训练本地不限时）。评分 Macro F1 × 100，同分按推理速度排名。规则详见 [docs/competition-rules.md](docs/competition-rules.md) 和 [docs/competition-faq.md](docs/competition-faq.md)。
-历史 EfficientNet-B4 教师最优：**Macro F1 0.8735 / Acc 87.27%**（固定 15% Holdout、9000 张、无 Bias）。当前 ConvNeXt-Small 教师尚未训练，不能把该分数视为新架构结果。
-设计文档：[docs/design-efficientnet-kd-pruning.md](docs/design-efficientnet-kd-pruning.md)
+历史最佳：ConvNeXt V2 Base 教师 Macro F1 0.9267 / Acc 92.72%；MobileNetV4 蒸馏学生 Macro F1 0.8635。当前目标：ConvNeXt V2 Base→Tiny 蒸馏，学生目标 >0.8685。
 
 ## 开发环境
 
@@ -21,11 +20,12 @@ dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练
 - 开发方式：纯模块化 `.py` 文件，`main.ipynb` 作为 Jupyter 入口
 - 模块结构：`config.py`（超参数）→ `data/`（加载+增强）→ `models/`（timm骨干封装+蒸馏）→ `training/`（教师训练+蒸馏）→ `inference/`（ONNX导出+CPU推理）→ `utils/`（指标+日志）
 - **Windows 特别说明**：
-  - `num_workers` 自动设为 6（`config.py` 检测 `sys.platform`），避免 multiprocessing spawn 卡死（32 线程 CPU：6×4 OMP=24 线程）
+  - **必须使用 PowerShell**，不通过 Bash 执行 Python/系统命令
+  - **运行 Python 前必须 `$env:PYTHONIOENCODING = 'utf-8'`**
+  - `num_workers` 设为 0，避免 IPC 共享内存压力
   - `pin_memory` 自动检测 CUDA 可用性
   - 混合精度（BF16）仅在 CUDA 上生效，CPU 上自动跳过
   - 数据集路径通过 `config.py` 中的 `data_roots: "auto"` 自动发现
-  - OpenMP/MKL 线程数按 CPU 核数自适应（32 核 → 8 线程/worker）
 
 ## 目录结构
 
@@ -41,7 +41,6 @@ dew/rime/sandstorm 通过 `class_aliases` 映射到 `other`，暂不参与训练
 | `results/tb_results/`                          | TensorBoard 日志存放处                                                         |
 | `_OVERVIEW.md`                                 | 项目介绍，**从 README.md 自动同步**，请勿手动编辑，修改 README.md 后 pull 即可 |
 | `docs/接口文档.md`                             | 模块 API 接口文档                                                              |
-| `docs/design-efficientnet-kd-pruning.md`       | 技术方案设计文档                                                               |
 | `docs/competition-rules.md`                    | 比赛规则文件                                                                   |
 | `docs/competition-faq.md`                      | 比赛 FAQ                                                                       |
 | `app_spec.yml`                                 | 定义模型输入输出，用于部署服务（待创建）                                       |
@@ -151,20 +150,22 @@ python -m pytest tests/ -v
 
 ### 教师模型优化组合
 
-单阶段 Cosine 训练，共 20 epoch，无 SAM。Teacher LR warmup 2 轮，Cosine 退火至 eta_min=5e-6。对齐 ConvNeXt 官方训练风格，无 DRW 过采样、无阶段分割。
+单阶段 Cosine 训练，共 20 epoch，无 SAM。Per-step Warmup(2ep) → Cosine(18ep, eta_min=1e-6)，LLRD layer_decay=0.6。对齐 ConvNeXt V2 官方 finetune 风格，无 DRW 过采样、无阶段分割。
 
 | 策略 | 参数 | 说明 |
 |---|---|---|
-| 分类头 | Dropout(0.2) → Linear | 直接连接骨干特征与 6 类输出 |
-| 分层学习率 | backbone=3e-5，head=3e-4 | 新初始化分类头使用 10× LR；norm/bias 不做 weight decay |
-| CrossEntropy | label smoothing=0 | 六类均衡；避免 Focal 放大冲突标签 |
-| MixUp | α=0.1 | 唯一软标签正则；消融实验最优 |
-| EMA | decay=0.99993 | 半衰期约 1.8-2.1 epoch；每轮仅验证 EMA 并选优 |
+| 分类头 | GAP → LayerNorm → Linear(init×0.001) | 保留预训练 LayerNorm，小初始化新 FC（pre_logits=False） |
+| LLRD | layer_decay=0.6, head_lr=1.5e-4, min_lr=1e-6 | group-wise 逐层衰减，stem→head 渐进放权；norm/bias 不做 weight decay |
+| Per-step 调度 | Warmup(2ep) → Cosine(18ep) | 所有参数组共享倍率，替代 epoch 级调度 |
+| CrossEntropy | label smoothing=0 | 四类均衡；避免 Focal 放大冲突标签 |
+| MixUp | α=0.1 | 唯一软标签正则；消融实验最优；CutMix=0, RandomErasing=0 |
+| EMA | decay=0.9999 | 半衰期约 3.3 epoch；每步更新，每轮同时验证 raw + EMA 并选优 |
+| DropPath | 0.1 | Stochastic Depth（官方 Base 默认值） |
+| Weight Decay | 0.05 | 对齐官方 ConvNeXt V2 finetune |
 | BF16 AMP | autocast + clip_grad | RTX 5070 原生支持，无需 GradScaler |
-| Per-Class Label Smoothing | 关闭 | 避免与 MixUp 重复软化边界 |
-| Logit Adjustment | 关闭 | 独立 evaluation 无收益 |
+| Grad Clip | 5.0 | 官方建议值；若从不触发可考虑关闭 |
 
-当前架构为 ConvNeXt-Small@384 → MobileNetV4-Medium@256，KD 特征按 reduction `8/16/32` 对齐。旧 EfficientNet Teacher/Student checkpoint 与训练备份均不兼容，必须重新训练。
+当前架构为 ConvNeXt V2 Base@384 → ConvNeXt V2 Tiny@384，KD 特征按 reduction `4/8/16/32` 对齐所有 4 个 Stage。旧 ConvNeXt V1 / MobileNetV4 checkpoint 与训练备份均不兼容，必须重新训练。
 
 学生先蒸馏 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 4×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加固定权重 `0.05` 的多尺度特征 MSE。最佳学生按 Val Macro F1 选择。
 
@@ -173,9 +174,9 @@ python -m pytest tests/ -v
 - **SAM 对该任务无效**：SAM rho=0.05 导致 Macro F1 从 0.8931 跌到 0.8744，sunny recall 和 cloudy precision 双降，训练时间翻倍。已移除
 - **cloudy↔sunny 是最大混淆对**：sunny→cloudy 1350（13.5%），rainy→cloudy 1248（12.5%），foggy→cloudy 1231（12.3%）。cloudy 精度仅 0.6877，是核心瓶颈
 - **thundery/snowy 几乎完美**：F1 > 0.96，特征鲜明
-- **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm；每轮仅验证 EMA，并按 EMA Macro F1 选择最佳 checkpoint
+- **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm / Layer-wise LR；每轮同时验证 raw + EMA，并按 EMA Macro F1 选择最佳 checkpoint
 - **蒸馏训练指标口径**：训练侧记录 Objective/KD/Feature loss；验证侧记录同口径 loss + F1/Acc，最佳学生按 `Val Macro F1` 选择
-- **教师直接部署不可行**：ConvNeXt-Small@384 ONNX 188MB，CPU 推理 86.6ms/张（22× slower than student），60k 测试集约需 87 分钟，超比赛 70 分钟限制。蒸馏到 MobileNetV4-Medium@288（27MB / 3.95ms）是必须的
+- **教师直接部署不可行**：教师模型 ONNX 体积大、CPU 推理慢，超比赛 70 分钟限制。蒸馏到轻量学生模型（ConvNeXt V2 Tiny@384）是必须的
 
 ## 注意事项
 
@@ -195,7 +196,7 @@ python -m pytest tests/ -v
 - ONNX 自动加载前必须通过 manifest 校验（checkpoint 哈希、类别、架构、输入尺寸）
 - `active_class_names` = `class_names` - `skip_classes`，推理/ONNX 构建必须用此而非 `class_names`（否则维度错位）
 - 教师模型最终保存到 `results/teacher_best.pth`（训练周期备份在 `results/checkpoints/teacher/`）
-- 学生蒸馏最优保存到 `results/checkpoints/distill/student_distilled_best.pth`
+- 学生蒸馏最优保存到 `results/student_best.pth`
 - **Windows**：PowerShell 命令（`Test-Path`、`Remove-Item` 等）需用 `PowerShell` 工具，不要通过 `Bash` 执行
 - **NotebookEdit**：`git checkout`/`git stash` 后需先重新 `Read` notebook，否则会报 "modified since read" 错误
 - **nn.Module 损失函数**：带 buffer 的损失需 `.to(device)`，`register_buffer` 确保 buffer 随 module 移动

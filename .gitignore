@@ -31,3 +31,7 @@ results/benchmark_cpu_*.json
 # 本地消融实验产物
 results/experiments/
 results/archive/
+
+# 错误分析产物（自动生成）
+results/error_analysis/
+results/error_analysis_full/
