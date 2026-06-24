@@ -15,11 +15,12 @@ from torchvision.datasets import ImageFolder
 
 from config import CONFIG
 from data.augmentations import get_train_transforms, get_val_transforms
-from utils.data_split import split_train_val_indices
 
 _CACHE_SCHEMA_VERSION = 2
 _MANIFEST_NAME = ".manifest.json"
 _PREPARED_CACHE = {}
+# 项目根目录（config.py 所在目录），用于解析相对路径
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _seed_worker(worker_id):
@@ -105,9 +106,14 @@ def _collect_zip_class_names(zip_path):
         return []
 
     top_dirs = {parts[0] for parts in member_parts}
-    if len(top_dirs) == 1 and all(len(parts) >= 3 for parts in member_parts):
-        member_parts = [parts[1:] for parts in member_parts]
-        top_dirs = {parts[0] for parts in member_parts}
+    if len(top_dirs) == 1:
+        # 如果大部分成员深度 >= 3，剥离外壳目录
+        # 浅层文件（如 test.csv）不应阻止剥离
+        deep = [p for p in member_parts if len(p) >= 3]
+        shallow = [p for p in member_parts if len(p) == 2]
+        if deep and len(deep) >= len(shallow):
+            member_parts = [p[1:] for p in deep]
+            top_dirs = {parts[0] for parts in member_parts}
 
     split_keys = {"train", "test", "val", "validation"}
     if top_dirs & split_keys:
@@ -251,7 +257,7 @@ def _get_data_roots(verbose=True):
         list[dict]: [{"path": ..., "class_map": {...}}, ...]
     """
     cfg = CONFIG
-    raw = cfg.get("data_roots", [])
+    raw = cfg.get("train_data_root", cfg.get("data_roots", []))
 
     # --- auto 模式：自动发现 ---
     if raw == "auto":
@@ -334,6 +340,12 @@ def _resolve_src_dir(entry):
         return resolved_path
 
     src_path = entry["path"]
+
+    # 解析相对路径：相对于项目根目录
+    if not os.path.isabs(src_path):
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        src_path = os.path.join(project_root, src_path)
+        entry["_resolved_abs"] = src_path
 
     if not os.path.exists(src_path):
         print(f"  [!] Source not found: {src_path}")
@@ -597,10 +609,20 @@ def _validate_dataset_contract(root):
     }
 
 
-def _merge_sources(destination, entries):
+def _merge_sources(destination, entries, dedup_index=None):
+    """
+    合并数据源到目标目录
+
+    Args:
+        destination: str — 目标目录
+        entries: list[dict] — 数据源列表
+        dedup_index: dict | None — {class: {sha256: True}} 去重索引，
+                    为训练集构建时传入测试集索引，copy 时自动跳过重复图片
+    """
     target_classes = CONFIG.get("class_names", [])
     skip_classes = CONFIG.get("skip_classes", [])
     total_files = 0
+    dupes_skipped = 0
 
     for i, entry in enumerate(entries):
         src_dir = _resolve_src_dir(entry)
@@ -619,8 +641,15 @@ def _merge_sources(destination, entries):
             dst_class_dir = os.path.join(destination, dst_class_name)
             os.makedirs(dst_class_dir, exist_ok=True)
 
+            cls_dedup = dedup_index.get(dst_class_name, {}) if dedup_index else None
             copied = 0
             for src_file in files:
+                # 去重：对比测试集哈希索引（SHA-256）
+                if cls_dedup:
+                    h = hashlib.sha256(open(src_file, "rb").read()).hexdigest()
+                    if h in cls_dedup:
+                        dupes_skipped += 1
+                        continue
                 relative_path = os.path.relpath(
                     src_file,
                     src_dir,
@@ -656,10 +685,10 @@ def _merge_sources(destination, entries):
         for name in os.listdir(destination)
         if os.path.isdir(os.path.join(destination, name))
     )
-    print(
-        f"Dataset merge complete - {total_files} total files "
-        f"across {len(existing_classes)} classes: {existing_classes}"
-    )
+    summary = f"Dataset merge complete - {total_files} total files across {len(existing_classes)} classes: {existing_classes}"
+    if dupes_skipped:
+        summary += f" (dedup skipped {dupes_skipped} duplicate(s))"
+    print(summary)
 
 
 def _source_inventory(entries):
@@ -768,95 +797,41 @@ def _replace_cache_directory(build_root, destination):
             shutil.rmtree(backup, ignore_errors=True)
 
 
-def prepare_data():
+def _prepare_test_data_roots():
     """
-    将多个数据源合并到带清单校验的可写缓存目录
+    解析测试数据源列表，为每个条目自动生成 class_map
 
-    自动处理：
-    - 多源合并（逐类逐文件复制，同名跳过）
-    - 平铺型 & 嵌套型（train/test/val/{class}/）目录结构
-    - .zip 文件自动解压到临时目录
-    - 类名映射（class_map + class_aliases）
-    - 缺失数据源跳过并警告
-    - 数据源或类别配置变化时原子重建缓存
+    测试数据源不使用 "auto" 模式，直接从 config 的 test_data_roots 列表读取。
+    每个条目可以是路径字符串或 {path, class_map} 字典。
+    类名通过 class_aliases 自动映射。
 
     Returns:
-        str: 合并后可写数据目录路径
+        list[dict]: [{"path": ..., "class_map": {...}}, ...]
     """
-    dst = os.path.abspath(CONFIG["writable_root"])
-    config_key = _canonical_json({
-        "destination": dst,
-        "data_roots": CONFIG.get("data_roots", CONFIG.get("data_root")),
-        "class_names": CONFIG.get("class_names", []),
-        "active_class_names": CONFIG.get("active_class_names", []),
-        "skip_classes": CONFIG.get("skip_classes", []),
-        "class_aliases": CONFIG.get("class_aliases", {}),
-    })
-    if _PREPARED_CACHE.get(dst) == config_key and os.path.isdir(dst):
-        return dst
+    cfg = CONFIG
+    raw = cfg.get("test_data_roots", [])
+    if not raw:
+        print("[test data] test_data_roots 为空，跳过测试集准备")
+        return []
 
-    entries = _get_data_roots(verbose=False)
-    build_root = None
-    try:
-        expected_manifest = _build_manifest_spec(entries)
-        current_manifest = _read_manifest(dst)
-        if (
-            current_manifest is not None
-            and current_manifest.get("fingerprint")
-            == expected_manifest["fingerprint"]
-        ):
-            try:
-                counts = _validate_dataset_contract(dst)
-            except (RuntimeError, FileNotFoundError) as error:
-                print(f"[数据缓存] 校验失败，将重新构建: {error}")
-            else:
-                if counts == current_manifest.get("class_counts"):
-                    _PREPARED_CACHE[dst] = config_key
-                    print("[数据缓存] 校验通过，复用已有缓存")
-                    return dst
-                print("[数据缓存] 类别数量变化，将重新构建")
-        elif os.path.exists(dst):
-            if (
-                current_manifest is None
-                and _adopt_legacy_cache(dst, entries, expected_manifest)
-            ):
-                _PREPARED_CACHE[dst] = config_key
-                return dst
-            reason = (
-                "缺少缓存清单"
-                if current_manifest is None
-                else "配置或数据源发生变化"
-            )
-            print(f"[数据缓存] {reason}，将重新构建")
+    target = cfg.get("class_names", [])
+    aliases = cfg.get("class_aliases", {})
 
-        # --- 到达此处表示需要重建缓存 ---
-        # 此时才打印 auto-discover 详情（只在真正重建时显示）
-        _print_auto_discover_summary(entries)
-        parent = os.path.dirname(dst)
-        os.makedirs(parent, exist_ok=True)
-        build_root = tempfile.mkdtemp(
-            prefix=f".{os.path.basename(dst)}.build-",
-            dir=parent,
-        )
-        _merge_sources(build_root, entries)
-        counts = _validate_dataset_contract(build_root)
+    entries = []
+    for entry in raw:
+        entry = _normalize_entry(entry)
+        src_classes = _collect_entry_class_names(entry)
+        auto_map = _auto_class_map(src_classes, target, aliases)
+        if auto_map:
+            entry["class_map"] = auto_map
+        entries.append(entry)
 
-        manifest = dict(expected_manifest)
-        manifest["class_counts"] = counts
-        _write_manifest(build_root, manifest)
-        _replace_cache_directory(build_root, dst)
-        build_root = None
-
-        _PREPARED_CACHE[dst] = config_key
-        return dst
-    finally:
-        if build_root is not None and os.path.exists(build_root):
-            shutil.rmtree(build_root, ignore_errors=True)
-        _cleanup_resolved_sources(entries)
+    return entries
 
 
 def create_dataloaders(
         data_root=None,
+        test_root=None,
         img_size=None,
         batch_size=None,
         num_workers=None,
@@ -864,8 +839,13 @@ def create_dataloaders(
     """
     创建训练和验证 DataLoader
 
+    训练集：来自 train_data_root（原始 weather_classification/）
+    验证集：来自 test_data_roots（Kaggle 外部测试集）
+    不再做随机切分 — 训练/测试数据源完全独立
+
     Args:
-        data_root: str — 数据根目录（默认从 CONFIG 读取）
+        data_root: str — 训练数据根目录（默认从 prepare_data() 获取）
+        test_root: str — 测试数据根目录（默认从 prepare_test_data() 获取）
         img_size: int — 图片尺寸
         batch_size: int — 批次大小
         num_workers: int — 数据加载线程数
@@ -874,45 +854,41 @@ def create_dataloaders(
         tuple: (train_loader, val_loader, class_counts, class_names)
     """
     cfg = CONFIG
-    root = data_root if data_root is not None else prepare_data()
+    train_root, test_root = _run_data_pipeline(data_root, test_root)
     size = img_size if img_size is not None else cfg["student_img_size"]
     bs = batch_size if batch_size is not None else cfg["kd_batch_size"]
     nw = num_workers if num_workers is not None else cfg["num_workers"]
 
-    # 全量加载以获取类别分布
-    full_dataset = ImageFolder(root)
+    # 训练集
+    train_dataset = ImageFolder(train_root, transform=get_train_transforms(size))
     expected_classes = list(cfg.get("active_class_names", []))
-    if full_dataset.classes != expected_classes:
+    if train_dataset.classes != expected_classes:
         raise RuntimeError(
-            "ImageFolder 类别索引与模型配置不一致: "
-            f"dataset={full_dataset.classes}, CONFIG={expected_classes}"
+            "训练集类别索引与模型配置不一致: "
+            f"dataset={train_dataset.classes}, CONFIG={expected_classes}"
         )
-    num_classes = len(full_dataset.classes)
-    class_counts = np.bincount(full_dataset.targets, minlength=num_classes)
+    num_classes = len(train_dataset.classes)
+    class_counts = np.bincount(train_dataset.targets, minlength=num_classes)
 
-    # 分层划分训练集/验证集
-    train_idx, val_idx = split_train_val_indices(
-        full_dataset.targets,
-        cfg["val_split"],
-        cfg["seed"],
+    # 验证/测试集
+    if test_root is None or not os.path.isdir(test_root):
+        raise RuntimeError(
+            "测试集不可用！请检查 config.test_data_roots 或数据源"
+        )
+    test_dataset = ImageFolder(
+        test_root,
+        transform=get_val_transforms(size, crop_pct=val_crop_pct),
     )
-
-    # 分别创建两个 ImageFolder 实例（不同 transform）+ Subset
-    train_ds = torch.utils.data.Subset(
-        ImageFolder(root, transform=get_train_transforms(size)),
-        train_idx,
-    )
-    val_ds = torch.utils.data.Subset(
-        ImageFolder(
-            root,
-            transform=get_val_transforms(size, crop_pct=val_crop_pct),
-        ),
-        val_idx,
-    )
+    if test_dataset.classes != expected_classes:
+        raise RuntimeError(
+            "测试集类别索引与模型配置不一致: "
+            f"dataset={test_dataset.classes}, CONFIG={expected_classes}"
+        )
+    test_class_counts = np.bincount(test_dataset.targets, minlength=num_classes)
 
     prefetch = cfg.get("prefetch_factor", 2)
     train_loader = DataLoader(
-        train_ds, batch_size=bs, shuffle=True,
+        train_dataset, batch_size=bs, shuffle=True,
         num_workers=nw, pin_memory=torch.cuda.is_available(),
         persistent_workers=nw > 0,
         prefetch_factor=prefetch if nw > 0 else None,
@@ -920,7 +896,7 @@ def create_dataloaders(
         generator=_make_generator(cfg["seed"]),
     )
     val_loader = DataLoader(
-        val_ds, batch_size=bs, shuffle=False,
+        test_dataset, batch_size=bs, shuffle=False,
         num_workers=nw, pin_memory=torch.cuda.is_available(),
         persistent_workers=nw > 0,
         prefetch_factor=prefetch if nw > 0 else None,
@@ -928,11 +904,91 @@ def create_dataloaders(
         generator=_make_generator(cfg["seed"] + 1),
     )
 
-    class_names = full_dataset.classes
+    class_names = train_dataset.classes
     print(f"Classes: {class_names}")
-    print(f"Class distribution: {dict(zip(class_names, class_counts.astype(int)))}")
-    print(f"Train samples: {len(train_ds)}, Val samples: {len(val_ds)}")
+    print(f"Train distribution: {dict(zip(class_names, class_counts.astype(int)))}")
+    print(f"Test  distribution: {dict(zip(class_names, test_class_counts.astype(int)))}")
+    print(f"Train samples: {len(train_dataset)}, Test samples: {len(test_dataset)}")
 
     return train_loader, val_loader, class_counts, class_names
 
 
+# ============================================================
+# 统一数据管线入口（使用 file_index 模块）
+# ============================================================
+
+_PIPELINE_DONE = None  # (train_root, test_root) 缓存
+
+
+def _run_data_pipeline(train_root_override=None, test_root_override=None):
+    """
+    执行五步管线：build → split → balance → move → cleanup
+
+    幂等：目录已存在且含文件时跳过管线
+    """
+    global _PIPELINE_DONE
+    if _PIPELINE_DONE is not None:
+        return _PIPELINE_DONE
+
+    cfg = CONFIG
+    train_root = train_root_override or os.path.join(
+        _PROJECT_ROOT, cfg.get("train_writable_root", "_data/weather/train"))
+    test_root = test_root_override or os.path.join(
+        _PROJECT_ROOT, cfg.get("test_writable_root", "_data/weather/test"))
+
+    # 快速路径：目标目录已存在且有文件 → 直接复用
+    active = cfg["active_class_names"]
+    train_ok = all(
+        os.path.isdir(os.path.join(train_root, cls))
+        and os.listdir(os.path.join(train_root, cls))
+        for cls in active
+    )
+    test_ok = all(
+        os.path.isdir(os.path.join(test_root, cls))
+        and os.listdir(os.path.join(test_root, cls))
+        for cls in active
+    )
+    if train_ok and test_ok:
+        print("[pipeline] 目标目录已就绪，跳过重建")
+        _PIPELINE_DONE = (train_root, test_root)
+        return train_root, test_root
+
+    from data.file_index import (
+        build_index, split_lists, balance_lists, move_files, cleanup,
+    )
+
+    # [1] 扫描建指纹
+    index = build_index()
+
+    # [2] 分裂
+    train_list, test_list = split_lists(index)
+
+    # [3] 平衡
+    train_list, test_list = balance_lists(index, train_list, test_list)
+
+    # [4] 移动
+    move_files(index, train_list, test_list, train_root, test_root)
+
+    # [5] 清理
+    cleanup()
+
+    _PIPELINE_DONE = (train_root, test_root)
+    return train_root, test_root
+
+
+def prepare_all_data():
+    """运行完整管线，返回 (train_root, test_root)"""
+    return _run_data_pipeline()
+
+
+# 向后兼容 — 旧脚本仍可调用 prepare_data() / prepare_test_data()
+def prepare_data():
+    """返回训练数据目录（向后兼容）"""
+    train_root, _ = _run_data_pipeline()
+    return train_root
+
+
+def prepare_test_data():
+    """返回测试数据目录（向后兼容）"""
+    _, test_root = _run_data_pipeline()
+    return test_root
