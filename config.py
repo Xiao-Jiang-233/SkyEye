@@ -33,23 +33,25 @@ if torch.cuda.is_available():
 
 CONFIG = {
     # ---- 数据 ----
-    # 多数据集自动处理：
-    #   "auto" — 自动扫描 datasets/ 下所有导入，发现 weather_classification/ 或 .zip，
-    #            内置别名表自动映射类名差异，合并到 writable_root
-    #   列表 — 手动指定，每个条目可以是:
-    #           1. 字符串路径（类名需与 class_names 一致）
-    #           2. dict {path, class_map}（手动映射：foggy→haze, snowy→snow）
-    #   支持 .zip 文件（自动解压到临时目录）
-    "data_roots": "auto",
-    "writable_root": "_data/weather",  # 将只读数据集合并复制到此可写目录
-    # 类名别名表：源目录名 → 标准 class_names
-    # 未命中任何匹配规则 → 保留原名，下游自动跳过（不加载）
+    # === 训练数据源 ===
+    # "auto" — 自动扫描 datasets/<hash>/weather_classification/ 目录
+    #           datasets/ 根级的 .zip 文件不会被扫到（它们属于测试集）
+    "train_data_root": "auto",
+    "train_writable_root": "_data/weather/train",  # 训练集缓存目录（仅 weather_classification/）
+    # 类名别名表：源目录名 → 标准 class_names（训测共用）
     "class_aliases": {
-        "cloud": "cloudy",
-        "rain": "rainy",
-        "snow": "snowy",
-        "sun": "sunny",
+        "cloud": "cloudy", "rain": "rainy", "snow": "snowy", "sun": "sunny",
+        "Cloudy": "cloudy", "Rainy": "rainy", "Snowy": "snowy", "Sunny": "sunny",
+        "Rain": "rainy", "Shine": "sunny", "shine": "sunny",
     },
+    # === 测试数据源（Kaggle 外部数据集） ===
+    "test_data_roots": [
+        "datasets/rome-weather-classification.zip",
+        "datasets/multiclass-weather-dataset_pratik2901.zip",
+        "datasets/multiclass-weather-dataset_vijaygiitk.zip",
+        "datasets/weather-dataset.zip",
+    ],
+    "test_writable_root": "_data/weather/test",  # 测试集缓存目录
     # ImageFolder 按字母排序目录，class_names 必须与此一致，否则标签索引错位
     "class_names": sorted(["cloudy", "rainy", "snowy", "sunny", "other"]),
     "skip_classes": ["other"],
@@ -60,7 +62,7 @@ CONFIG = {
     "kd_batch_size": 8,
     "teacher_crop_pct": 1.0,
     "student_crop_pct": 1.0,
-    "val_split": 0.15,             # 验证集比例
+    # val_split 已废弃 — 训练/测试使用独立数据源，不再随机切分验证集
 
     # ---- 教师模型 ----
     "teacher_model": "convnextv2_base.fcmae_ft_in22k_in1k_384",
