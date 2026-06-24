@@ -1,5 +1,5 @@
 # ============ data/dataset.py ============
-"""数据集加载：ImageFolder → DataLoader，含类别权重计算"""
+"""数据集加载：ImageFolder -> DataLoader，含类别权重计算"""
 import hashlib
 import json
 import os
@@ -132,13 +132,14 @@ def _collect_entry_class_names(entry):
 
 def _auto_class_map(src_class_dirs, target_classes, aliases):
     """
-    自动生成类名映射：源目录名 → 标准类名
+    自动生成类名映射：源目录名 -> 标准类名
 
     匹配规则（按优先级）:
-    1. 精确匹配 → 无需映射
-    2. 命中 aliases 表 → 用别名映射
-    3. 模糊匹配（小写后包含关系）→ 自动关联
-    4. 以上都不匹配 → 警告并跳过
+    1. 精确匹配 class_names -> 无需映射
+    2. 命中 aliases 表，且目标在 class_names 中 -> 用别名映射
+    3. 命中 aliases 表，但目标不在 class_names 中 -> 不映射，下游跳过
+    4. 模糊匹配（小写后完全一致）-> 自动关联
+    5. 以上都不匹配 -> 不映射，保留原名，下游因不在 class_names 自动跳过
 
     Args:
         src_class_dirs: list[str] — 源数据集下的类目录名
@@ -146,7 +147,7 @@ def _auto_class_map(src_class_dirs, target_classes, aliases):
         aliases: dict — 别名映射表
 
     Returns:
-        dict: {src_name: target_name}  需要重命名的映射
+        dict: {src_name: target_name}  需要重命名的映射（不含跳过类）
     """
     class_map = {}
     target_set = set(target_classes)
@@ -163,6 +164,7 @@ def _auto_class_map(src_class_dirs, target_classes, aliases):
             if mapped in target_set:
                 class_map[src] = mapped
                 continue
+            # 别名目标不在 class_names -> 不映射，保留原名，下游跳过
 
         # 3) 模糊匹配（小写后完全一致）
         src_lower = src.lower()
@@ -170,8 +172,7 @@ def _auto_class_map(src_class_dirs, target_classes, aliases):
             class_map[src] = target_lower[src_lower]
             continue
 
-        # 4) 无法匹配
-        print(f"    ⚠ Unknown class '{src}' — not in class_names or aliases, will skip")
+        # 4) 无法匹配 -> 不映射，保留原名，下游 _iter_class_dirs 跳过
 
     return class_map
 
@@ -194,7 +195,7 @@ def _scan_datasets_dir(datasets_root, target_classes, aliases):
         list[dict]: [{"path": ..., "class_map": {...}}, ...]
     """
     if not os.path.isdir(datasets_root):
-        print(f"  ⚠ datasets/ directory not found: {datasets_root}")
+        print(f"  [!] datasets/ directory not found: {datasets_root}")
         return []
 
     entries = []
@@ -230,7 +231,7 @@ def _scan_datasets_dir(datasets_root, target_classes, aliases):
                 found = True
 
         if not found:
-            print(f"  ⚠ Skipping {import_name}: no weather_classification/, zip, or class dirs found")
+            print(f"  [!] Skipping {import_name}: no weather_classification/, zip, or class dirs found")
 
     return entries
 
@@ -307,7 +308,7 @@ def _print_auto_discover_summary(entries):
         name = os.path.basename(path)
         if class_map:
             alias_summary = ", ".join(
-                f"{s}→{t}" for s, t in sorted(class_map.items())
+                f"{s}->{t}" for s, t in sorted(class_map.items())
             )
             sources.append(f"{name} (class_map: {alias_summary})")
         else:
@@ -335,7 +336,7 @@ def _resolve_src_dir(entry):
     src_path = entry["path"]
 
     if not os.path.exists(src_path):
-        print(f"  ⚠ Source not found: {src_path}")
+        print(f"  [!] Source not found: {src_path}")
         return None
 
     # 如果是 zip 文件，解压到临时目录
@@ -374,7 +375,7 @@ def _resolve_src_dir(entry):
     if os.path.isdir(src_path):
         return src_path
 
-    print(f"  ⚠ Source is not a directory or zip: {src_path}")
+    print(f"  [!] Source is not a directory or zip: {src_path}")
     return None
 
 
@@ -393,7 +394,7 @@ def _iter_class_dirs(src_dir, class_map, target_classes, skip_classes=None):
 
     自动识别两种目录结构：
     - 平铺型：src/cloudy/*.jpg, src/haze/*.jpg ...
-    - 嵌套型：src/train/cloudy/*.jpg, src/test/cloudy/*.jpg ...  → 自动合并 train+test
+    - 嵌套型：src/train/cloudy/*.jpg, src/test/cloudy/*.jpg ...  -> 自动合并 train+test
 
     Args:
         src_dir: str — 数据源根目录
@@ -445,10 +446,10 @@ def _iter_class_dirs(src_dir, class_map, target_classes, skip_classes=None):
                      if os.path.isfile(os.path.join(cls_dir, f))]
             dst_cls = class_map.get(src_cls, src_cls)
             if target_classes and dst_cls not in target_classes:
-                print(f"    ⚠ {src_cls}→{dst_cls}: not in class_names, skipping")
+                print(f"    [!] {src_cls}->{dst_cls}: not in class_names, skipping")
                 continue
             if dst_cls in skip:
-                print(f"    ⏭ {src_cls}→{dst_cls}: in skip_classes, skipping")
+                print(f"    [skip] {src_cls}->{dst_cls}: in skip_classes, skipping")
                 continue
             yield (src_cls, files, dst_cls)
 
@@ -909,7 +910,7 @@ def create_dataloaders(
         val_idx,
     )
 
-    prefetch = cfg.get("prefetch_factor", 4)
+    prefetch = cfg.get("prefetch_factor", 2)
     train_loader = DataLoader(
         train_ds, batch_size=bs, shuffle=True,
         num_workers=nw, pin_memory=torch.cuda.is_available(),

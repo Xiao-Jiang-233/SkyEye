@@ -4,7 +4,6 @@ SkyEye 天气分类项目 — 超参数配置中心
 所有模块通过 `from config import CONFIG` 统一获取参数
 """
 import os
-import sys
 
 # 使用国内 HF 镜像下载 timm 预训练权重（hf-mirror.com）
 # 必须在导入 timm / huggingface_hub 之前设置
@@ -27,40 +26,9 @@ if torch.cuda.is_available():
     torch.backends.cudnn.allow_tf32 = True
 
 
-# ---- 自适应硬件检测 ----
-
-def _auto_num_workers():
-    """自适应 DataLoader 线程数。
-
-    Windows spawn 下取 6（32 线程 CPU：6×4 OMP=24 线程，留 8 给主进程+GPU 驱动），
-    Linux 取 CPU 核数的一半（上限 8）。
-    """
-    cpu_count = os.cpu_count() or 4
-    if sys.platform == "win32":
-        return min(6, max(2, cpu_count // 6))
-    return min(8, max(0, cpu_count // 2))
-
-
-def _detect_amp():
-    """自适应混合精度策略。
-
-    sm_80+ (Ampere/Hopper/Blackwell) → bfloat16，无需 GradScaler
-    sm_70-75 (Volta/Turing)        → float16 + GradScaler
-    CPU / 无 CUDA                  → 关闭 AMP
-    """
-    if not torch.cuda.is_available():
-        return {"amp_dtype": None, "use_grad_scaler": False}
-
-    cc = torch.cuda.get_device_capability()
-    sm = cc[0] * 10 + cc[1]  # e.g. (8, 9) → 89
-
-    if sm >= 80:
-        return {"amp_dtype": "bfloat16", "use_grad_scaler": False}
-    else:
-        return {"amp_dtype": "float16", "use_grad_scaler": True}
-
-
-_AMP = _detect_amp()
+# ---- 硬件设定（手动） ----
+# RTX 5070 (Blackwell, sm_120) → bfloat16，无需 GradScaler
+# Windows 11, 32 线程 CPU → num_workers=6（6×4 OMP=24，留 8 给主进程+GPU 驱动）
 
 
 CONFIG = {
@@ -74,54 +42,40 @@ CONFIG = {
     #   支持 .zip 文件（自动解压到临时目录）
     "data_roots": "auto",
     "writable_root": "_data/weather",  # 将只读数据集合并复制到此可写目录
-    # 类名别名表：自动发现时，将不同命名的类目录映射到标准 class_names（形容词）
+    # 类名别名表：源目录名 → 标准 class_names
+    # 未命中任何匹配规则 → 保留原名，下游自动跳过（不加载）
     "class_aliases": {
-        # ---- foggy 的别名（雾 / 能见度降低类） ----
-        "haze": "foggy",
-        "fog": "foggy",
-        "fogsmog": "foggy",       # 雾霾（fog + smog 连写）
-        "smog": "foggy",          # 雾霾
-        # ---- snowy 的别名（冰雪 / 冻结降水类） ----
-        "snow": "snowy",
-        "frost": "snowy",
-        "glaze": "snowy",
-        # ---- rainy 的别名 ----
+        "cloud": "cloudy",
         "rain": "rainy",
-        # ---- thundery 的别名（雷暴 / 强对流类） ----
-        "thunder": "thundery",
-        "thunderstorm": "thundery",
-        "lightning": "thundery",  # 闪电
-        "hail": "thundery",
-        # ---- sunny 的补充类别 ----
-        "rainbow": "sunny",
-        # ---- 暂不训练的兜底类别 ----
-        "dew": "other",
-        "rime": "other",
-        "sandstorm": "other",
+        "snow": "snowy",
+        "sun": "sunny",
     },
     # ImageFolder 按字母排序目录，class_names 必须与此一致，否则标签索引错位
-    "class_names": sorted(["cloudy", "foggy", "rainy", "snowy", "sunny", "thundery", "other"]),
-    "skip_classes": ["other", "foggy", "thundery"],
+    "class_names": sorted(["cloudy", "rainy", "snowy", "sunny", "other"]),
+    "skip_classes": ["other"],
     # active_class_names = class_names - skip_classes，模型实际输出的类别（推理/偏差必须用这个）
     "teacher_img_size": 384,
-    "student_img_size": 288,
-    "teacher_batch_size": 16,
+    "student_img_size": 384,
+    "teacher_batch_size": 6,
     "kd_batch_size": 8,
     "teacher_crop_pct": 1.0,
-    "student_crop_pct": 0.95,
+    "student_crop_pct": 1.0,
     "val_split": 0.15,             # 验证集比例
 
     # ---- 教师模型 ----
-    "teacher_model": "convnext_small.fb_in22k_ft_in1k_384",
+    "teacher_model": "convnextv2_base.fcmae_ft_in22k_in1k_384",
     "teacher_pretrained": True,
-    "teacher_epochs": 20,           # 单阶段 Cosine 训练，无阶段分割
-    "teacher_lr": 3e-5,
-    "teacher_head_lr": 3e-4,
-    "teacher_weight_decay": 2e-2,
-    "teacher_warmup_epochs": 2,     # Teacher LR warmup，占总轮数 10%
+    "teacher_epochs": 20,           # 20 epoch warmup+cosine
+    "teacher_lr": 3e-5,             # 骨干顶层峰值 LR
+    "teacher_head_lr": 1.5e-4,      # 分类头峰值 LR（小初始化配合，备选 3e-4）
+    "teacher_weight_decay": 0.05,   # 对齐官方 ConvNeXt V2 finetune
+    "teacher_warmup_epochs": 2,     # 0.1× → 1.0× 线性 warmup（10% 比例）
+    "teacher_min_lr": 1e-6,         # Cosine 退火下限
+    "teacher_layer_decay": 0.6,     # group-wise 逐层 LR 衰减（输入 → 输出递增）
+    "teacher_drop_path_rate": 0.1,  # Stochastic Depth（官方 Base 默认）
 
     # ---- 知识蒸馏 ----
-    "student_model": "mobilenetv4_conv_medium.e500_r256_in1k",
+    "student_model": "convnextv2_tiny.fcmae_ft_in22k_in1k_384",
     "dkd_temperature": 4.0,
     "dkd_alpha": 1.0,                    # Target Class KD 权重
     "dkd_beta": 4.0,                     # Non-Target Class KD 权重（消融最优: Beta=4 → Macro F1=0.8644）
@@ -129,26 +83,25 @@ CONFIG = {
     "dkd_ce_weight": 1.0,
     "dkd_warmup_epochs": 4,         # DKD 权重 0.25→0.5→0.75→1.0
     "kd_feature_weight": 0.05,           # 中间层特征损失权重（消融最优: 0.05, T=4, Beta=4）
-    "feature_schedule": "constant",       # feature 权重调度: "constant" | "warmup" | "decay" | "warmup_decay"
+    "feature_schedule": "warmup_decay",       # feature 权重调度: "constant" | "warmup" | "decay" | "warmup_decay"
     "kd_feature_reductions": [8, 16, 32],
     "kd_epochs": 20,
     "kd_lr": 3e-4,
     "kd_weight_decay": 1e-4,        # 蒸馏 AdamW 正则化
     "kd_lr_warmup_epochs": 2,       # Student LR warmup，占总轮数 10%
-    "grad_clip_max_norm": 1.0,       # 梯度裁剪阈值
+    "grad_clip_max_norm": 5.0,       # 梯度裁剪阈值（官方建议 5.0；若从不触发可关闭）
 
 
     # ---- 通用 ----
     "device": "cuda" if torch.cuda.is_available() else "cpu",
     "seed": 42,
     "fp16": True,                 # 混合精度训练（仅 CUDA 生效）
-    "amp_dtype": _AMP["amp_dtype"],           # auto: sm≥80→bfloat16, sm<80→float16
-    "use_grad_scaler": _AMP["use_grad_scaler"],  # FP16 需要 GradScaler 防 underflow
+    "amp_dtype": "bfloat16",             # RTX 5070 Blackwell → bfloat16
+    "use_grad_scaler": False,            # bfloat16 无需 GradScaler
     "use_tb": True,              # TensorBoard 日志（需 pip install tensorboard）
     "log_interval": 50,          # 训练进度条刷新间隔（batch 数）
     "progress_max_interval": float("inf"),  # 禁止 tqdm 按默认 10 秒强制刷新
-    "num_workers": _auto_num_workers(),  # 自适应：Win→4, Linux→min(8, cpu//2)
-    "prefetch_factor": 4,          # DataLoader 预取队列深度（默认 2），加大让 GPU 不等 CPU
+    "num_workers": 0,                # 单进程加载，消除 Windows IPC 共享内存压力（ERROR_COMMITMENT_LIMIT）
     "use_channels_last": True,     # NHWC 内存格式 → tensor core 吞吐 +10-20%（仅 CUDA 生效）
     "training_backup_interval": 5,  # 每隔 N 轮保存完整备份（续训用）
     "training_backup_keep": 3,      # 完整备份滚动保留份数
@@ -156,7 +109,7 @@ CONFIG = {
     "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
     "label_smoothing": 0.0,      # MixUp 已提供软标签正则，避免重复平滑
     "mixup_alpha": 0.1,            # 消融实验最优；降低不自然天气混合，0.0=关闭
-    "ema_decay": 0.99993,          # 半衰期约 1.8-2.1 epoch
+    "ema_decay": 0.9999,           # 官方推荐；batch 16×2125 step/epoch → 半衰期 ≈3.3 epoch
 
     # ---- 推理 ----
     "inference_device": "cpu",           # 比赛评测用 CPU 推理
@@ -169,7 +122,7 @@ CONFIG = {
     "teacher_ckpt_dir": "results/checkpoints/teacher",
     "teacher_ckpt": "results/teacher_best.pth",
     "distill_ckpt_dir": "results/checkpoints/distill",
-    "distilled_ckpt": "results/checkpoints/distill/student_distilled_best.pth",
+    "distilled_ckpt": "results/student_best.pth",
     "onnx_path": "results/weather_model.onnx",
     "onnx_int8_path": "results/weather_model_int8.onnx",
     "onnx_manifest_path": "results/weather_model.manifest.json",
