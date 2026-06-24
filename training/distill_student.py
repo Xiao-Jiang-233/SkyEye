@@ -3,14 +3,14 @@
 知识蒸馏入口脚本
 
 流程：加载 Teacher → DKD + Feature 蒸馏 → 输出最佳学生
-输出：results/checkpoints/distill/student_distilled_best.pth
+输出：results/student_best.pth
 """
 import os
 
 import torch
 
 from config import CONFIG
-from models.weather_efficientnet import WeatherEfficientNet
+from models.weather_classifier import WeatherClassifier
 from models.distill_wrapper import DistillationTrainer
 from data.dataset import create_dataloaders
 from utils.checkpoint import seed_everything
@@ -27,7 +27,7 @@ def train_student(resume_path=None):
 
     # 1) 加载训练好的教师模型
     print(f"Loading teacher: {cfg['teacher_model']} ...")
-    teacher = WeatherEfficientNet(
+    teacher = WeatherClassifier(
         model_name=cfg["teacher_model"],
         num_classes=cfg["num_classes"],
         pretrained=False,  # 使用自己训练的权重
@@ -51,7 +51,7 @@ def train_student(resume_path=None):
 
     # 2) 创建学生模型
     print(f"Creating student: {cfg['student_model']} ...")
-    student = WeatherEfficientNet(
+    student = WeatherClassifier(
         model_name=cfg["student_model"],
         num_classes=cfg["num_classes"],
         pretrained=(resume_path is None),

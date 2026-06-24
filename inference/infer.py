@@ -153,7 +153,7 @@ def load_model(model_path=None, device=None):
         print(f"[警告] 跳过过期 FP32 ONNX: {'; '.join(reasons)}")
 
     # 3) PyTorch 回退（显式路径或 ONNX 不存在时）
-    from models.weather_efficientnet import WeatherEfficientNet
+    from models.weather_classifier import WeatherClassifier
 
     model_path = model_path or cfg["distilled_ckpt"]
     if not os.path.isfile(model_path):
@@ -165,7 +165,7 @@ def load_model(model_path=None, device=None):
         raise FileNotFoundError(
             f"未找到可用 ONNX 模型或 PyTorch 权重: {model_path}{detail}"
         )
-    model = WeatherEfficientNet(
+    model = WeatherClassifier(
         model_name=cfg["student_model"],
         num_classes=cfg["num_classes"],
         pretrained=False,

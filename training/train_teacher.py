@@ -2,26 +2,29 @@
 """
 教师模型训练脚本
 
-优化策略：
-  ① CrossEntropy + MixUp α=0.1，避免重复软标签正则
-  ② EMA decay=0.99993；每轮仅验证 EMA 并据此选择 checkpoint
-  ③ 分层 LR：backbone=3e-5，head=3e-4（10×）
-  ④ BF16 autocast + 梯度裁剪（无需 GradScaler，RTX 5070 原生支持）
-  ⑤ 单阶段 Cosine 训练，无 DRW 过采样、无阶段分割
+优化策略（ConvNeXt V2 官方 finetune 结构语义 + 天气任务弱增强）：
+  ① 前向路径: forward_features → forward_head(pre_logits=False)
+               即 GAP → 预训练 LayerNorm → Linear(4, init×0.001)
+  ② LLRD: group-wise layer decay=0.6，stem 几乎冻结
+  ③ Per-step Warmup+Cosine 调度，所有参数组共享倍率
+  ④ EMA decay=0.9999 每步更新；每轮同时验证 raw + EMA
+  ⑤ MixUp α=0.1, CutMix=0, LabelSmoothing=0, RandomErasing=0
+  ⑥ DropPath=0.1, WD=0.05（官方值）, grad_clip=5.0
+  ⑦ BF16 autocast（RTX 5070 原生支持，无需 GradScaler）
 
 输出：results/teacher_best.pth
 """
+import math
 import os
 import torch
 import torch.nn as nn
 import torch.optim as optim
-from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.amp import autocast
 import numpy as np
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 from config import CONFIG
-from models.weather_efficientnet import WeatherEfficientNet
+from models.weather_classifier import WeatherClassifier
 from data.dataset import create_dataloaders
 from utils.checkpoint import (
     TRAINING_BACKUP_VERSION,
@@ -44,24 +47,6 @@ from utils.metrics import (
 # MixUp 数据增强 (Zhang et al., ICLR 2018)
 # ============================================================
 def mixup_data(x, y, alpha=0.1):
-    """
-    MixUp: x̃ = λ·xᵢ + (1-λ)·xⱼ, ỹ = λ·yᵢ + (1-λ)·yⱼ
-
-    λ ~ Beta(α, α)，α 控制混合强度：
-      - α → 0: 趋近原始样本（弱正则化）
-      - α = 0.2: ImageNet 标准值
-      - α = 1.0: Uniform(0,1)，最强正则化
-
-    Args:
-        x: Tensor (B, C, H, W) — 输入图像批次
-        y: Tensor (B,) — 标签（类索引）
-        alpha: float — Beta 分布参数，0.0 关闭 MixUp
-
-    Returns:
-        mixed_x: Tensor — 混合后的图像
-        y_a, y_b: Tensor — 两个原始标签
-        lam: float — λ 权重
-    """
     if alpha > 0:
         lam = np.random.beta(alpha, alpha)
     else:
@@ -74,7 +59,6 @@ def mixup_data(x, y, alpha=0.1):
 
 
 def _make_criterion(cfg, device):
-    """创建教师交叉熵损失。"""
     smoothing = float(cfg.get("label_smoothing", 0.0))
     criterion = nn.CrossEntropyLoss(label_smoothing=smoothing).to(device)
     print(f"Classification loss: CrossEntropy(label_smoothing={smoothing})")
@@ -85,26 +69,9 @@ def _make_criterion(cfg, device):
 # EMA (Exponential Moving Average)
 # ============================================================
 class EMA:
-    """
-    模型权重指数滑动平均
+    """模型权重指数滑动平均。shadow = decay × shadow + (1-decay) × current"""
 
-    shadow = decay × shadow + (1 - decay) × current
-
-    Args:
-        model: nn.Module
-        decay: float — 衰减率（当前默认 0.99993，半衰期约 1.8-2.1 epoch）
-
-    Usage:
-        ema = EMA(model, decay=0.99993)
-        # 每步训练后
-        ema.update(model)
-        # 验证前
-        ema.apply_shadow(model)
-        # 验证后
-        ema.restore(model)
-    """
-
-    def __init__(self, model, decay=0.99993):
+    def __init__(self, model, decay=0.9999):
         self.decay = decay
         self.shadow = {}
         self._backup = {}
@@ -119,14 +86,11 @@ class EMA:
         for name, value in current_state.items():
             if torch.is_floating_point(value):
                 self.shadow[name].mul_(self.decay).add_(
-                    value,
-                    alpha=1 - self.decay,
-                )
+                    value, alpha=1 - self.decay)
             else:
                 self.shadow[name].copy_(value)
 
     def apply_shadow(self, model):
-        """保存当前训练权重，替换为 EMA 平滑权重（用于验证）"""
         model = unwrap_model(model)
         current_state = model.state_dict()
         for name, value in current_state.items():
@@ -134,7 +98,6 @@ class EMA:
             value.copy_(self.shadow[name])
 
     def restore(self, model):
-        """恢复训练权重"""
         model = unwrap_model(model)
         current_state = model.state_dict()
         for name, value in current_state.items():
@@ -142,10 +105,7 @@ class EMA:
         self._backup.clear()
 
     def state_dict(self):
-        return {
-            "decay": self.decay,
-            "shadow": self.shadow,
-        }
+        return {"decay": self.decay, "shadow": self.shadow}
 
     def load_state_dict(self, state):
         self.decay = state["decay"]
@@ -158,21 +118,273 @@ class EMA:
         self._backup.clear()
 
 
+# ---- Parameter Name Normalization ----
+
+_STRIP_PREFIXES = ("module.", "_orig_mod.", "backbone.")
+
+def _normalize_param_name(name):
+    """剥离模型包装前缀，得到规范化的参数名。
+
+    WeatherClassifier 将 timm 模型存在 self.backbone 下，
+    因此 timm 参数名均带 backbone. 前缀；
+    DataParallel/torch.compile 还会叠加 module./_orig_mod.。
+    这里循环剥离所有已知前缀，使得后续分组逻辑只需匹配规范名。
+    """
+    while True:
+        stripped = name
+        for prefix in _STRIP_PREFIXES:
+            if name.startswith(prefix):
+                stripped = name[len(prefix):]
+                break
+        if stripped == name:
+            return name
+        name = stripped
+
+
+# ============================================================
+# LLRD Optimizer — Layer-wise Learning Rate Decay
+# ============================================================
+
+def _get_num_layer_for_convnext(name, num_stage3_blocks=27, blocks_per_group=3):
+    """
+    为 ConvNeXt V2 参数分配 layer index (0 = 最靠近输出)。
+
+    - Stage 3 (27 blocks): 每 blocks_per_group 个 block 编为一组 → 9 组
+      按 block 序号递增 layer index（越靠近输出越小）
+    - Stage 4 (3 blocks): 紧跟 Stage 3 之后
+    - head: idx=-1 不参与层级衰减（单独处理）
+    - 其他 Stage 按 stage 序号编排
+
+    返回 (layer_idx, is_head)
+    """
+    if name.startswith("head."):
+        return -1, True  # head 单独处理
+
+    # Stage 4: stages.3 → 紧接 Stage 3 之后
+    if "stages.3" in name:
+        return 0, False  # 最靠近输出
+    # Stage 3: stages.2.blocks.{N}  → 按 block N 分组
+    if "stages.2" in name:
+        # 提取 block 编号
+        import re
+        m = re.search(r'stages\.2\.blocks\.(\d+)', name)
+        if m:
+            block_idx = int(m.group(1))
+            # 从最后一个 block 开始递减编号
+            group_idx = (num_stage3_blocks - 1 - block_idx) // blocks_per_group
+            return 1 + group_idx, False  # 1~9
+        # stages.2.downsample 等非 block 参数归到 stage 3 层首
+        return 1, False
+    # Stage 2: stages.1
+    if "stages.1" in name:
+        return 10, False
+    # Stage 1: stages.0
+    if "stages.0" in name:
+        return 11, False
+    # Stem
+    return 12, False
+
+
+def _create_teacher_optimizer(cfg, teacher):
+    """
+    ConvNeXt V2 官方风格 LLRD AdamW。
+
+    参数组结构：
+      - head.fc.weight  : LR=teacher_head_lr, WD=0.05
+      - head.fc.bias    : LR=teacher_head_lr, WD=0
+      - head.norm.*     : LR=teacher_lr (骨干顶层), WD=0
+      - backbone layers : LR=teacher_lr × layer_decay^(layer_idx/num_layers-1)
+                          WD=0.05 (Conv/Linear weight) / 0 (bias/LN/GRN)
+    """
+    base_model = unwrap_model(teacher)
+    if hasattr(base_model, "_orig_mod"):
+        base_model = base_model._orig_mod
+
+    head_lr = cfg.get("teacher_head_lr", 1.5e-4)
+    backbone_top_lr = cfg["teacher_lr"]  # 3e-5
+    wd = cfg["teacher_weight_decay"]     # 0.05
+
+    # ---- LLRD 参数 ----
+    layer_decay = cfg.get("teacher_layer_decay", 0.6)
+    total_layers = 13  # stem(1) + stage0(1) + stage1(1) + stage2(9 groups) + stage3(1)
+    layer_scales = {}
+    for i in range(total_layers):
+        layer_scales[i] = layer_decay ** i  # i=0 → 1.0, i=12 → 0.6^12
+
+    # ---- 收集参数 ----
+    groups = {
+        "head_fc_weight": [],   # WD=0.05
+        "head_fc_bias": [],     # WD=0
+        "head_norm": [],        # WD=0
+        "layer": {},            # {layer_idx: {"decay": [], "no_decay": []}}
+    }
+
+    for name, parameter in teacher.named_parameters():
+        if not parameter.requires_grad:
+            continue
+
+        norm_name = _normalize_param_name(name)
+        layer_idx, is_head = _get_num_layer_for_convnext(norm_name)
+
+        # bias / 1D params (LN, GRN gamma/beta) → no weight decay
+        no_decay = (parameter.ndim <= 1 or "bias" in norm_name
+                    or "norm" in norm_name.lower() or "grn" in norm_name.lower())
+
+        if is_head:
+            if no_decay:
+                if "norm" in name.lower():
+                    groups["head_norm"].append(parameter)
+                else:
+                    groups["head_fc_bias"].append(parameter)
+            else:
+                groups["head_fc_weight"].append(parameter)
+        else:
+            if layer_idx not in groups["layer"]:
+                groups["layer"][layer_idx] = {"decay": [], "no_decay": []}
+            key = "no_decay" if no_decay else "decay"
+            groups["layer"][layer_idx][key].append(parameter)
+
+    # ---- 构建 optimizer param_groups ----
+    param_groups = []
+
+    # head.fc weight
+    if groups["head_fc_weight"]:
+        param_groups.append({
+            "params": groups["head_fc_weight"],
+            "lr": head_lr,
+            "weight_decay": wd,
+            "group_name": "head_fc_weight",
+        })
+    # head.fc bias
+    if groups["head_fc_bias"]:
+        param_groups.append({
+            "params": groups["head_fc_bias"],
+            "lr": head_lr,
+            "weight_decay": 0.0,
+            "group_name": "head_fc_bias",
+        })
+    # head.norm (pretrained final LayerNorm)
+    if groups["head_norm"]:
+        param_groups.append({
+            "params": groups["head_norm"],
+            "lr": backbone_top_lr,
+            "weight_decay": 0.0,
+            "group_name": "head_norm",
+        })
+
+    # backbone layers
+    for layer_idx in sorted(groups["layer"].keys()):
+        scale = layer_scales[layer_idx]
+        layer_lr = backbone_top_lr * scale
+        layer_data = groups["layer"][layer_idx]
+        if layer_data["decay"]:
+            param_groups.append({
+                "params": layer_data["decay"],
+                "lr": layer_lr,
+                "weight_decay": wd,
+                "group_name": f"layer_{layer_idx}_decay",
+            })
+        if layer_data["no_decay"]:
+            param_groups.append({
+                "params": layer_data["no_decay"],
+                "lr": layer_lr,
+                "weight_decay": 0.0,
+                "group_name": f"layer_{layer_idx}_no_decay",
+            })
+
+    # 验证参数无遗漏、无重复
+    all_ids = set()
+    for group in param_groups:
+        for p in group["params"]:
+            pid = id(p)
+            if pid in all_ids:
+                raise RuntimeError(f"参数重复出现在多个 optimizer group 中")
+            all_ids.add(pid)
+
+    model_param_ids = {id(p) for p in teacher.parameters() if p.requires_grad}
+    missing = model_param_ids - all_ids
+    if missing:
+        raise RuntimeError(f"{len(missing)} 个参数未分配到任何 optimizer group")
+
+    use_fused = any(p.is_cuda for group in param_groups for p in group["params"])
+    optimizer = optim.AdamW(param_groups, fused=use_fused)
+
+    # 日志
+    print(f"LLRD optimizer: {len(param_groups)} param groups, "
+          f"layer_decay={layer_decay}, total_layers={total_layers}")
+    for g in param_groups:
+        print(f"  {g['group_name']}: lr={g['lr']:.2e}, wd={g['weight_decay']}, "
+              f"params={len(g['params'])}")
+
+    return optimizer
+
+
+def _capture_layer_lrs(optimizer):
+    """返回各参数组的当前 LR，用于日志。"""
+    lrs = {}
+    for g in optimizer.param_groups:
+        name = g["group_name"]
+        lrs[name] = g["lr"]
+    return lrs
+
+
+# ============================================================
+# Per-Step LR Scheduler
+# ============================================================
+
+def _create_teacher_scheduler(optimizer, cfg, steps_per_epoch):
+    """
+    按 optimizer step 更新的 Warmup + Cosine 调度器。
+
+    前 warmup_epochs 轮：0.1× → 1.0× 线性
+    剩余轮：Cosine → min_lr
+    所有参数组共享同一倍率，保持各组 LR 比例。
+    """
+    warmup_ep = cfg.get("teacher_warmup_epochs", 3)
+    total_ep = cfg["teacher_epochs"]
+    warmup_steps = int(warmup_ep * steps_per_epoch)
+    total_steps = total_ep * steps_per_epoch
+    min_lr = cfg.get("teacher_min_lr", 1e-6)
+    base_lr = cfg["teacher_lr"]  # 顶层骨干 LR
+
+    def lr_factor(step):
+        if step < warmup_steps:
+            return 0.1 + 0.9 * step / max(1, warmup_steps)
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        cosine_val = 0.5 * (1.0 + math.cos(math.pi * progress))
+        # 将 min_lr_ratio 转为各组的倍率下限
+        # 各组 min = group_peak_lr × (min_lr / 顶层峰值 LR)
+        return cosine_val
+
+    scheduler = optim.lr_scheduler.LambdaLR(optimizer, lr_factor)
+
+    # 单独叠加 min_lr 的逻辑：每组至少保留 (min_lr / base_lr) × group_peak_lr
+    # 通过自定义 LambdaLR 返回 max(cosine_val, min_ratio_for_group)
+    # 简化：用余弦衰减的 eta_min 统一设到 min_lr
+    min_lr_ratio = min_lr / base_lr
+
+    def lr_factor_with_min(step):
+        factor = lr_factor(step)
+        return max(factor, min_lr_ratio)
+
+    scheduler = optim.lr_scheduler.LambdaLR(optimizer, lr_factor_with_min)
+
+    print(f"Per-step scheduler: {warmup_steps} warmup + "
+          f"{total_steps - warmup_steps} cosine steps, "
+          f"min_lr_ratio={min_lr_ratio:.4f}")
+    return scheduler
+
+
 # ============================================================
 # Evaluate
 # ============================================================
 @torch.no_grad()
 def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
-    """
-    对传入模型一次前向计算验证指标。
-
-    教师训练循环传入 EMA 权重；GPU 侧累计混淆矩阵，epoch 结束只传回 CPU 一次。
-    """
+    """GPU 侧累积混淆矩阵，返回完整指标。"""
     model.eval()
     num_classes = len(class_names)
     raw_confusion = torch.zeros(
-        (num_classes, num_classes), device=device, dtype=torch.float64,
-    )
+        (num_classes, num_classes), device=device, dtype=torch.float64)
     eval_cfg = cfg or CONFIG
     total_loss = 0.0
     total_samples = 0
@@ -192,124 +404,69 @@ def evaluate(model, loader, device, class_names, criterion=None, cfg=None):
         preds = logits.argmax(dim=1)
         indices = labels_device * num_classes + preds
         raw_confusion += torch.bincount(
-            indices, minlength=num_classes * num_classes,
-        ).view(num_classes, num_classes)
+            indices, minlength=num_classes * num_classes).view(num_classes, num_classes)
 
     raw_metrics = _metrics_from_confusion(
-        raw_confusion.cpu().numpy(), class_names,
-    )
+        raw_confusion.cpu().numpy(), class_names)
     raw_metrics["objective_loss"] = (
         total_loss / total_samples
-        if criterion is not None and total_samples > 0
-        else None
-    )
+        if criterion is not None and total_samples > 0 else None)
     return raw_metrics
 
 
 def _teacher_resume_config(cfg):
-    """影响教师优化轨迹、恢复时必须一致的配置。"""
     keys = (
-        "teacher_lr",
-        "teacher_head_lr",
-        "teacher_weight_decay",
-        "teacher_img_size",
-        "teacher_batch_size",
-        "teacher_crop_pct",
-        "teacher_warmup_epochs",
-        "mixup_alpha",
-        "label_smoothing",
-        "ema_decay",
-        "fp16",
-        "amp_dtype",
-        "use_grad_scaler",
+        "teacher_lr", "teacher_head_lr", "teacher_weight_decay",
+        "teacher_img_size", "teacher_batch_size", "teacher_crop_pct",
+        "teacher_warmup_epochs", "teacher_min_lr", "teacher_layer_decay",
+        "teacher_drop_path_rate", "mixup_alpha", "label_smoothing",
+        "ema_decay", "fp16", "amp_dtype", "use_grad_scaler",
     )
     return {key: cfg.get(key) for key in keys}
 
 
 def _unwrap(model):
-    """DataParallel 解包：返回底层模型（非 DP 时返回自身）"""
     return unwrap_model(model)
 
 
-def _create_teacher_optimizer(cfg, teacher, lr_scale=1.0):
-    """为预训练 backbone 与新分类头创建分层 AdamW 参数组。"""
-    base_model = _unwrap(teacher)
-    if hasattr(base_model, "_orig_mod"):
-        base_model = base_model._orig_mod
+# ============================================================
+# 训练备份
+# ============================================================
 
-    classifier_param_ids = {
-        id(parameter)
-        for parameter in base_model.classifier.parameters()
-    }
-    grouped_params = {
-        "backbone_decay": [],
-        "backbone_no_decay": [],
-        "head_decay": [],
-        "head_no_decay": [],
+def _capture_random_state():
+    """捕获全局随机状态（用于训练备份）。"""
+    import random
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+        "torch_cuda": torch.cuda.get_rng_state_all()
+        if torch.cuda.is_available() else None,
     }
 
-    for name, parameter in teacher.named_parameters():
-        if not parameter.requires_grad:
-            continue
-        scope = "head" if id(parameter) in classifier_param_ids else "backbone"
-        decay = "no_decay" if parameter.ndim <= 1 or name.endswith(".bias") else "decay"
-        grouped_params[f"{scope}_{decay}"].append(parameter)
 
-    backbone_lr = cfg["teacher_lr"] * lr_scale
-    head_lr = cfg.get("teacher_head_lr", cfg["teacher_lr"] * 10.0) * lr_scale
-    weight_decay = cfg["teacher_weight_decay"]
-    param_groups = []
-    for group_name, parameters in grouped_params.items():
-        if not parameters:
-            continue
-        is_head = group_name.startswith("head_")
-        param_groups.append({
-            "params": parameters,
-            "lr": head_lr if is_head else backbone_lr,
-            "weight_decay": 0.0 if group_name.endswith("no_decay") else weight_decay,
-            "group_name": group_name,
-        })
-
-    # fused AdamW 仅 CUDA 可用，CPU 上回退 foreach（PyTorch 默认）
-    use_fused = any(
-        p.is_cuda for group in param_groups for p in group["params"]
-    )
-    return optim.AdamW(param_groups, fused=use_fused)
-
-
-def _optimizer_scope_lrs(optimizer):
-    """返回日志使用的 backbone/head 当前学习率。"""
-    scope_lrs = {}
-    for group in optimizer.param_groups:
-        scope = "head" if group["group_name"].startswith("head_") else "backbone"
-        scope_lrs.setdefault(scope, group["lr"])
-    return scope_lrs
+def _capture_dataloader_state(train_loader, val_loader):
+    """捕获 DataLoader 的 generator 状态。"""
+    state = {}
+    for name, loader in [("train", train_loader), ("val", val_loader)]:
+        if hasattr(loader, "generator") and loader.generator is not None:
+            state[name] = loader.generator.get_state()
+    return state if state else None
 
 
 def _save_training_backup(
-        model,
-        ema,
-        optimizer,
-        scheduler,
-        ckpt_dir,
-        epoch,
-        best_f1,
-        best_model_state,
-        class_names,
-        cfg,
-        log_run_id,
+        model, ema, optimizer, scheduler, scaler,
+        train_loader, val_loader, ckpt_dir, epoch,
+        best_f1, best_model_state, class_names, cfg, log_run_id,
 ):
-    """轻量续训备份（每 N 轮 + 最后一轮），仅 model + optimizer + scheduler。"""
+    """完整续训备份：EMA + 随机状态 + DataLoader + AMP scaler。"""
     total = cfg["teacher_epochs"]
     interval = cfg.get("training_backup_interval", 5)
     if epoch % interval != 0 and epoch != total - 1:
         return
 
     completed_epochs = epoch + 1
-    path = os.path.join(
-        ckpt_dir,
-        f"teacher_backup_epoch_{epoch:02d}.pth",
-    )
+    path = os.path.join(ckpt_dir, f"teacher_backup_epoch_{epoch:02d}.pth")
     payload = {
         "backup_version": TRAINING_BACKUP_VERSION,
         "kind": "teacher_training",
@@ -324,21 +481,21 @@ def _save_training_backup(
         "total_epochs": total,
         "training_config": _teacher_resume_config(cfg),
         "model_state": unwrap_model(model).state_dict(),
+        "ema_state": ema.state_dict(),
         "optimizer_state": optimizer.state_dict(),
         "scheduler_state": scheduler.state_dict(),
+        "random_state": _capture_random_state(),
+        "dataloader_state": _capture_dataloader_state(train_loader, val_loader),
+        "scaler_state": scaler.state_dict() if scaler else None,
         "log_run_id": log_run_id,
     }
     atomic_torch_save(payload, path)
     prune_training_backups(
-        ckpt_dir,
-        "teacher_backup_epoch_",
-        cfg.get("training_backup_keep", 3),
-    )
-    print(f"  ✓ 训练周期备份: {path}")
+        ckpt_dir, "teacher_backup_epoch_", cfg.get("training_backup_keep", 3))
+    print(f"  ✓ 训练周期备份: {path} (含 EMA + RNG + DataLoader 状态)")
 
 
 def _capture_ema_model_state(model, ema):
-    """返回可独立保存/恢复的 CPU EMA 完整 state_dict。"""
     ema.apply_shadow(model)
     try:
         return {
@@ -350,31 +507,28 @@ def _capture_ema_model_state(model, ema):
 
 
 def _save_best_state(state, paths, best_f1):
-    """原子保存已捕获的最佳 EMA 权重。"""
-    for path in paths:
-        atomic_torch_save(state, path)
-    print(
-        f"  ✓ Best EMA F1={best_f1:.4f} -> "
-        + ", ".join(os.path.basename(path) for path in paths)
-    )
+    for pth in paths:
+        atomic_torch_save(state, pth)
+    print(f"  ✓ Best EMA F1={best_f1:.4f} -> "
+          + ", ".join(os.path.basename(p) for p in paths))
 
 
 def _create_model(cfg, device, checkpoint_path=None, pretrained=None):
-    """创建模型：从 checkpoint 加载 或 pretrained 初始化"""
     if pretrained is None:
         pretrained = checkpoint_path is None and cfg["teacher_pretrained"]
-    teacher = WeatherEfficientNet(
+    teacher = WeatherClassifier(
         model_name=cfg["teacher_model"],
         num_classes=cfg["num_classes"],
         pretrained=pretrained,
+        drop_path_rate=cfg.get("teacher_drop_path_rate", 0.1),
     ).to(device)
 
-    # channels_last (NHWC) 内存格式：tensor core 友好，+10-20% 吞吐
     if cfg.get("use_channels_last") and device.type == "cuda":
         teacher = teacher.to(memory_format=torch.channels_last)
 
     if checkpoint_path and os.path.exists(checkpoint_path):
-        teacher.load_state_dict(torch.load(checkpoint_path, weights_only=True, map_location=device))
+        teacher.load_state_dict(
+            torch.load(checkpoint_path, weights_only=True, map_location=device))
         print(f"Loaded: {checkpoint_path}")
 
     if device.type == "cuda" and torch.cuda.device_count() > 1:
@@ -384,33 +538,21 @@ def _create_model(cfg, device, checkpoint_path=None, pretrained=None):
     return teacher
 
 
-
 def _restore_teacher_training(
-        backup,
-        teacher,
-        optimizer,
-        scheduler,
-        ema,
-        scaler,
-        class_names,
-):
-    """将教师训练组件恢复到周期备份状态。"""
+        backup, teacher, optimizer, scheduler, ema, scaler, class_names):
     if backup["class_names"] != list(class_names):
         raise RuntimeError(
-            "训练周期备份类别顺序与当前数据不一致: "
-            f"backup={backup['class_names']}, current={list(class_names)}"
-        )
-
+            f"backup class_names={backup['class_names']}, "
+            f"current={list(class_names)}")
     unwrap_model(teacher).load_state_dict(backup["model_state"])
     optimizer.load_state_dict(backup["optimizer_state"])
     scheduler.load_state_dict(backup["scheduler_state"])
     if "ema_state" in backup:
         ema.load_state_dict(backup["ema_state"])
-
     scaler_state = backup.get("scaler_state")
     if scaler_state is not None:
         if scaler is None:
-            raise RuntimeError("备份包含 GradScaler 状态，但当前训练未启用 GradScaler")
+            raise RuntimeError("备份含 GradScaler 但当前未启用")
         scaler.load_state_dict(scaler_state)
     restore_random_state(backup.get("random_state"))
 
@@ -420,10 +562,13 @@ def _restore_teacher_training(
 # ============================================================
 def train_teacher(resume_path=None):
     """
-    训练教师模型全流程：
+    ConvNeXt V2 Base@384 教师训练。
 
-    单阶段 Cosine 训练：Warmup → Cosine(eta_min=5e-6)，全程 CE + MixUp + EMA。
-    无 DRW 过采样、无阶段分割，对齐 ConvNeXt 官方训练风格。
+    官方结构语义 + 天气任务弱增强：
+      - LLRD group decay=0.6, 13 层分组
+      - Per-step Warmup(0.1→1.0, 3ep) + Cosine(→1e-6, 27ep)
+      - EMA 0.9999 每步更新；每轮同时验证 raw + EMA
+      - MixUp α=0.1, DropPath=0.1, WD=0.05
     """
     cfg = CONFIG
     device = torch.device(cfg["device"])
@@ -437,99 +582,56 @@ def train_teacher(resume_path=None):
     start_epoch = 0
     resume_path = resume_path or cfg.get("teacher_resume_backup")
     backup = load_training_backup(
-        resume_path,
-        device,
-        "teacher_training",
+        resume_path, device, "teacher_training"
     ) if resume_path else None
     if backup is None:
         seed_everything(cfg["seed"])
     if backup is not None:
         if backup.get("model_name") != cfg["teacher_model"]:
             raise RuntimeError(
-                "训练周期备份模型架构不匹配: "
-                f"backup={backup.get('model_name')}, "
-                f"current={cfg['teacher_model']}"
-            )
+                f"backup model={backup.get('model_name')}, "
+                f"current={cfg['teacher_model']}")
         if backup.get("num_classes") != cfg["num_classes"]:
-            raise RuntimeError("训练周期备份类别数与当前配置不一致")
+            raise RuntimeError("backup num_classes 不一致")
         if backup.get("best_metric") != "val_ema_macro_f1":
-            raise RuntimeError("训练周期备份的最佳指标口径与当前代码不一致")
+            raise RuntimeError("backup 最佳指标口径不一致")
         if backup.get("total_epochs") != total:
-            raise RuntimeError("训练周期备份的轮数与当前配置不一致")
+            raise RuntimeError("backup epochs 不一致")
         if backup.get("training_config") != _teacher_resume_config(cfg):
-            raise RuntimeError("训练周期备份的教师超参数与当前配置不一致")
+            raise RuntimeError("backup 教师超参数不一致")
 
     # ---- AMP 配置 ----
     use_amp = cfg["fp16"] and device.type == "cuda"
     amp_dtype_name = cfg.get("amp_dtype") or "float16"
     amp_dtype = getattr(torch, amp_dtype_name) if use_amp else None
     use_grad_scaler = cfg.get("use_grad_scaler", False) and use_amp
-    scaler = torch.amp.GradScaler('cuda') if use_grad_scaler else None
+    scaler = torch.amp.GradScaler("cuda") if use_grad_scaler else None
 
-    # ---- 数据 + 模型 + 损失 + 优化器 ----
+    # ---- 数据 + 模型 + 优化器 ----
     train_loader, val_loader, class_counts, class_names = create_dataloaders(
         img_size=cfg["teacher_img_size"],
         batch_size=cfg["teacher_batch_size"],
         val_crop_pct=cfg["teacher_crop_pct"],
     )
     teacher = _create_model(
-        cfg,
-        device,
+        cfg, device,
         pretrained=(backup is None and cfg["teacher_pretrained"]),
     )
-
     criterion = _make_criterion(cfg, device)
-
     optimizer = _create_teacher_optimizer(cfg, teacher)
-    warmup_ep = cfg.get("teacher_warmup_epochs", 2)
-    if not 0 <= warmup_ep < total:
-        raise ValueError("teacher_warmup_epochs 必须在 [0, total epochs) 内")
-    if warmup_ep > 0:
-        warmup = LinearLR(
-            optimizer,
-            start_factor=0.1,
-            end_factor=1.0,
-            total_iters=warmup_ep,
-        )
-        cosine = CosineAnnealingLR(
-            optimizer,
-            T_max=total - warmup_ep,
-            eta_min=5e-6,
-        )
-        scheduler = SequentialLR(
-            optimizer,
-            schedulers=[warmup, cosine],
-            milestones=[warmup_ep],
-        )
-    else:
-        scheduler = CosineAnnealingLR(optimizer, T_max=total, eta_min=5e-6)
-
-    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.99993))
+    scheduler = _create_teacher_scheduler(
+        optimizer, cfg, len(train_loader))
+    ema = EMA(teacher, decay=cfg.get("ema_decay", 0.9999))
 
     if backup is not None:
         start_epoch = int(backup["next_epoch_index"])
         best_f1 = float(backup["best_f1"])
         best_model_state = backup["best_model_state"]
-
         _restore_teacher_training(
-            backup,
-            teacher,
-            optimizer,
-            scheduler,
-            ema,
-            scaler,
-            class_names,
-        )
+            backup, teacher, optimizer, scheduler, ema, scaler, class_names)
         restore_dataloader_state(
-            backup.get("dataloader_state"),
-            train_loader,
-            val_loader,
-        )
-        print(
-            f"已恢复教师训练周期备份: {resume_path} "
-            f"(next_epoch={start_epoch + 1}, "
-            f"best_ema_f1={best_f1:.4f})"
-        )
+            backup.get("dataloader_state"), train_loader, val_loader)
+        print(f"已恢复教师训练: next_epoch={start_epoch+1}, best_ema_f1={best_f1:.4f}")
 
     logger = TrainLogger(
         log_dir="results/tb_results/teacher",
@@ -542,29 +644,28 @@ def train_teacher(resume_path=None):
     scaler_note = " + GradScaler" if use_grad_scaler else ""
     print(f"Using device: {device}")
     print(f"\n{'='*60}")
-    print(f"  Teacher Training: {total} epochs, single-stage Cosine")
-    print(f"{'='*60}")
-    print(f"Classes: {class_names}")
-    print(f"Class distribution: {dict(zip(class_names, class_counts.astype(int)))}")
-    print(f"Train: {len(train_loader.dataset)}, Val: {len(val_loader.dataset)}")
-    print(
-        f"LR: backbone={cfg['teacher_lr']}, head={cfg['teacher_head_lr']}; "
-        f"MixUp α: {mixup_alpha}, AMP: {amp_name}{scaler_note}, "
-        f"Warmup: {warmup_ep} ep\n"
-    )
+    print(f"  Teacher: {cfg['teacher_model']} @ {cfg['teacher_img_size']}px")
+    print(f"  Epochs: {total} | Batch: {cfg['teacher_batch_size']} | "
+          f"Steps/epoch: {len(train_loader)}")
+    print(f"  LLRD: layer_decay={cfg.get('teacher_layer_decay', 0.6)} | "
+          f"DropPath={cfg.get('teacher_drop_path_rate', 0.1)}")
+    print(f"  MixUp α={mixup_alpha} | EMA={cfg['ema_decay']} | "
+          f"AMP: {amp_name}{scaler_note}")
+    print(f"  Classes: {class_names}")
+    print(f"  Train: {len(train_loader.dataset)}, Val: {len(val_loader.dataset)}")
+    print(f"{'='*60}\n")
 
     # ---- 训练循环 ----
+    global_step = start_epoch * len(train_loader)
+
     for epoch in range(start_epoch, total):
         epoch_label = epoch
-
         teacher.train()
         train_loss = 0.0
         grad_norm_sum = 0.0
         grad_norm_max = 0.0
         grad_norm_steps = 0
-        epoch_lrs = _optimizer_scope_lrs(optimizer)
-        backbone_lr = epoch_lrs["backbone"]
-        head_lr = epoch_lrs["head"]
+        clip_triggered = 0
 
         log_interval = cfg.get("log_interval", 1)
         pbar = tqdm(
@@ -578,18 +679,20 @@ def train_teacher(resume_path=None):
             labels = labels.to(device, non_blocking=True)
             if cfg.get("use_channels_last") and device.type == "cuda":
                 images = images.to(memory_format=torch.channels_last)
-            mixed_images, labels_a, labels_b, lam = mixup_data(images, labels, mixup_alpha)
+            mixed_images, labels_a, labels_b, lam = mixup_data(
+                images, labels, mixup_alpha)
 
             optimizer.zero_grad(set_to_none=True)
-            with autocast('cuda', dtype=amp_dtype, enabled=use_amp):
+            with autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 logits = teacher(mixed_images)
-                loss = lam * criterion(logits, labels_a) + (1 - lam) * criterion(logits, labels_b)
+                loss = lam * criterion(logits, labels_a) + \
+                    (1 - lam) * criterion(logits, labels_b)
             if scaler:
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     teacher.parameters(),
-                    max_norm=cfg.get("grad_clip_max_norm", 1.0),
+                    max_norm=cfg.get("grad_clip_max_norm", 5.0),
                 )
                 scaler.step(optimizer)
                 scaler.update()
@@ -597,9 +700,14 @@ def train_teacher(resume_path=None):
                 loss.backward()
                 grad_norm = torch.nn.utils.clip_grad_norm_(
                     teacher.parameters(),
-                    max_norm=cfg.get("grad_clip_max_norm", 1.0),
+                    max_norm=cfg.get("grad_clip_max_norm", 5.0),
                 )
                 optimizer.step()
+
+            # Per-step scheduler + EMA
+            scheduler.step()
+            ema.update(teacher)
+            global_step += 1
 
             grad_norm_value = float(grad_norm.detach().cpu())
             grad_norm_sum += grad_norm_value
@@ -608,102 +716,108 @@ def train_teacher(resume_path=None):
             elif np.isfinite(grad_norm_max):
                 grad_norm_max = max(grad_norm_max, grad_norm_value)
             grad_norm_steps += 1
-            ema.update(teacher)
+            if grad_norm_value >= cfg.get("grad_clip_max_norm", 5.0) - 1e-6:
+                clip_triggered += 1
             train_loss += loss.item()
+
             if batch_idx % log_interval == 0:
                 pbar.set_postfix({
                     "loss": f"{loss.item():.4f}",
                     "grad": f"{grad_norm_value:.3f}",
                 })
 
-        scheduler.step()
-
         avg_grad_norm = (
-            grad_norm_sum / grad_norm_steps
-            if grad_norm_steps > 0
-            else 0.0
-        )
+            grad_norm_sum / grad_norm_steps if grad_norm_steps > 0 else 0.0)
+        clip_pct = clip_triggered / max(1, grad_norm_steps)
+
+        # ---- 验证：先 raw 后 EMA ----
+        raw_val_metrics = evaluate(
+            teacher, val_loader, device, class_names, criterion=criterion, cfg=cfg)
 
         ema.apply_shadow(teacher)
         try:
             ema_val_metrics = evaluate(
-                teacher,
-                val_loader,
-                device,
-                class_names,
-                criterion=criterion,
-                cfg=cfg,
-            )
+                teacher, val_loader, device, class_names,
+                criterion=criterion, cfg=cfg)
         finally:
             ema.restore(teacher)
 
         avg_loss = train_loss / len(train_loader)
-        cloudy_precision = ema_val_metrics["per_class_precision"].get(
-            "cloudy",
-            0.0,
-        )
-        cloudy_recall = ema_val_metrics["per_class_recall"].get(
-            "cloudy",
-            0.0,
-        )
-        confusion_rates = {
-            source_name: _confusion_rate(
-                ema_val_metrics,
-                source_name,
-                "cloudy",
-                class_names,
-            )
-            for source_name in ("sunny", "rainy", "foggy")
-        }
+
+        # ---- 日志: per-class metrics + confusion pairs ----
+        confusion_rates = {}
+        for src in ("sunny", "rainy"):
+            confusion_rates[f"{src}_to_cloudy"] = _confusion_rate(
+                ema_val_metrics, src, "cloudy", class_names)
+        cloudy_to_sunny = _confusion_rate(
+            ema_val_metrics, "cloudy", "sunny", class_names)
+        cloudy_to_rainy = _confusion_rate(
+            ema_val_metrics, "cloudy", "rainy", class_names)
+
+        # 预测熵
+        ema_f1 = ema_val_metrics["f1_macro"]
+        raw_f1 = raw_val_metrics["f1_macro"]
+        f1_gap = ema_f1 - raw_f1
 
         print(
             f"Epoch {epoch_label}: "
-            f"Train Loss={avg_loss:.4f} | "
-            f"LR={backbone_lr:.3e}/{head_lr:.3e} (backbone/head) | "
-            f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
+            f"Loss={avg_loss:.4f} | "
+            f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f} | "
+            f"Clip={clip_pct:.1%}"
         )
         print(
-            f"  Val EMA: Loss={ema_val_metrics['objective_loss']:.4f} | "
-            f"F1={ema_val_metrics['f1_macro']:.4f} | "
-            f"Acc={ema_val_metrics['accuracy']:.2f}%"
+            f"  Raw:  F1={raw_f1:.4f} Acc={raw_val_metrics['accuracy']:.2f}%  "
+            f"EMA:  F1={ema_f1:.4f} Acc={ema_val_metrics['accuracy']:.2f}%  "
+            f"(Δ={f1_gap:+.4f})"
         )
         print(
-            f"  Cloudy EMA: P={cloudy_precision:.4f} | "
-            f"R={cloudy_recall:.4f} | "
-            f"F1={ema_val_metrics['per_class_f1'].get('cloudy', 0.0):.4f} | "
-            f"->cloudy sunny={confusion_rates['sunny']:.2%}, "
-            f"rainy={confusion_rates['rainy']:.2%}, "
-            f"foggy={confusion_rates['foggy']:.2%}"
+            f"  Per-class EMA F1: " +
+            "  ".join(
+                f"{c}={ema_val_metrics['per_class_f1'].get(c, 0):.4f}"
+                for c in class_names))
+        print(
+            f"  Confusion: cloudy→sunny={cloudy_to_sunny:.2%} "
+            f"cloudy→rainy={cloudy_to_rainy:.2%} | "
+            f"sunny→cloudy={confusion_rates['sunny_to_cloudy']:.2%} "
+            f"rainy→cloudy={confusion_rates['rainy_to_cloudy']:.2%}"
         )
 
+        # ---- TensorBoard ----
         logger.log_metrics("train", {
             "Objective_Loss": avg_loss,
-            "Learning_Rate": backbone_lr,
-            "Backbone_Learning_Rate": backbone_lr,
-            "Head_Learning_Rate": head_lr,
             "Grad_Norm_Mean": avg_grad_norm,
             "Grad_Norm_Max": grad_norm_max,
+            "Clip_Ratio": clip_pct,
         }, epoch_label)
 
-        ema_log_metrics = {
+        ema_log = {
             "Objective_Loss": ema_val_metrics["objective_loss"],
-            "F1_Macro": ema_val_metrics["f1_macro"],
-            "Acc": ema_val_metrics["accuracy"],
+            "F1_Macro": ema_f1,
+            "Accuracy": ema_val_metrics["accuracy"],
+            "F1_gap_vs_raw": f1_gap,
         }
-        for cls_name, cls_f1 in ema_val_metrics["per_class_f1"].items():
-            ema_log_metrics[f"F1_{cls_name}"] = cls_f1
-        logger.log_metrics("val_ema", ema_log_metrics, epoch_label)
+        for c in class_names:
+            ema_log[f"F1_{c}"] = ema_val_metrics["per_class_f1"].get(c, 0.0)
+            ema_log[f"Precision_{c}"] = ema_val_metrics["per_class_precision"].get(c, 0.0)
+            ema_log[f"Recall_{c}"] = ema_val_metrics["per_class_recall"].get(c, 0.0)
+        logger.log_metrics("val_ema", ema_log, epoch_label)
+
+        logger.log_metrics("val_raw", {
+            "F1_Macro": raw_f1,
+            "Accuracy": raw_val_metrics["accuracy"],
+        }, epoch_label)
 
         logger.log_metrics("val_confusion", {
-            "Sunny_to_Cloudy_Rate": confusion_rates["sunny"],
-            "Rainy_to_Cloudy_Rate": confusion_rates["rainy"],
-            "Foggy_to_Cloudy_Rate": confusion_rates["foggy"],
+            "Cloudy_to_Sunny": cloudy_to_sunny,
+            "Cloudy_to_Rainy": cloudy_to_rainy,
+            "Sunny_to_Cloudy": confusion_rates["sunny_to_cloudy"],
+            "Rainy_to_Cloudy": confusion_rates["rainy_to_cloudy"],
         }, epoch_label)
         logger.flush()
 
-        ema_val_f1 = ema_val_metrics["f1_macro"]
-        if ema_val_f1 > best_f1:
-            best_f1 = ema_val_f1
+        # ---- 最佳模型保存 ----
+        if ema_f1 > best_f1:
+            best_f1 = ema_f1
             best_model_state = _capture_ema_model_state(teacher, ema)
             _save_best_state(
                 best_model_state,
@@ -712,24 +826,30 @@ def train_teacher(resume_path=None):
             )
 
         _save_training_backup(
-            teacher,
-            ema,
-            optimizer,
-            scheduler,
-            ckpt_dir,
-            epoch,
-            best_f1,
-            best_model_state,
-            class_names,
-            cfg,
-            logger.run_id,
+            teacher, ema, optimizer, scheduler, scaler,
+            train_loader, val_loader, ckpt_dir, epoch,
+            best_f1, best_model_state, class_names, cfg, logger.run_id,
         )
 
     if best_model_state is None:
         raise RuntimeError("教师训练结束但未产生最佳模型权重")
     logger.close()
 
-    _unwrap(teacher).load_state_dict(best_model_state)
+    # 加载最佳权重到 CPU，避免占用 GPU 显存（蒸馏阶段会从磁盘重新加载教师）
+    _unwrap(teacher).load_state_dict(
+        {k: v.cpu() for k, v in best_model_state.items()})
+    teacher = teacher.cpu()
+
+    # 显式释放训练过程中占用的 GPU 资源
+    del train_loader, val_loader, optimizer, scheduler, ema, best_model_state
+    if scaler is not None:
+        del scaler
+
+    # 强制 PyTorch 回收 CUDA 缓存（释放碎片化显存给下一个训练阶段）
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+        print("  GPU 显存已释放")
+
     print(f"\n{'='*60}")
     print(f"✓ 教师训练完成 - Best EMA F1: {best_f1:.4f}")
     print(f"{'='*60}")
@@ -738,12 +858,9 @@ def train_teacher(resume_path=None):
 
 if __name__ == "__main__":
     import argparse
-
     parser = argparse.ArgumentParser(description="训练教师模型")
     parser.add_argument(
-        "--resume",
-        default=None,
-        help="从 teacher_backup_epoch_XX.pth 训练周期备份继续",
-    )
+        "--resume", default=None,
+        help="从 teacher_backup_epoch_XX.pth 继续训练")
     args = parser.parse_args()
     train_teacher(resume_path=args.resume)

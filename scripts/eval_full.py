@@ -4,9 +4,9 @@
 使用 --full 可在全部 60k 上评估（含训练样本，仅用于调试）。
 
 用法：
-    python scripts/eval_full.py                                    # raw 完整 holdout
+    python scripts/eval_full.py                                    # 默认 checkpoint
     python scripts/eval_full.py --full                             # 全部 60k（含训练样本）
-    python scripts/eval_full.py results/checkpoints/distill/student_distilled_best.pth --model efficientnet_b0
+    python scripts/eval_full.py results/student_best.pth --model convnextv2_tiny.fcmae_ft_in22k_in1k_384 --img-size 384
 """
 import argparse
 import sys
@@ -17,11 +17,11 @@ import torch
 import numpy as np
 from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import ImageFolder
-from tqdm.auto import tqdm
+from tqdm import tqdm
 from sklearn.metrics import f1_score, classification_report, confusion_matrix
 
 from config import CONFIG
-from models.weather_efficientnet import WeatherEfficientNet
+from models.weather_classifier import WeatherClassifier
 from data.augmentations import get_val_transforms
 from data.dataset import prepare_data
 from utils.data_split import split_train_val_indices
@@ -80,7 +80,7 @@ def main():
     # 加载模型
     print(f"Checkpoint: {args.checkpoint}")
     print(f"Architecture: {model_name}")
-    model = WeatherEfficientNet(
+    model = WeatherClassifier(
         model_name=model_name,
         num_classes=cfg["num_classes"],
         pretrained=False,

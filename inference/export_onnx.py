@@ -14,7 +14,7 @@ import numpy as np
 import time
 
 from config import CONFIG
-from models.weather_efficientnet import WeatherEfficientNet
+from models.weather_classifier import WeatherClassifier
 from utils.artifacts import (
     artifact_metadata,
     create_manifest,
@@ -40,7 +40,7 @@ def export_to_onnx(model_path, onnx_path=None):
     if not os.path.isfile(model_path):
         raise FileNotFoundError(f"待导出的模型权重不存在: {model_path}")
 
-    model = WeatherEfficientNet(
+    model = WeatherClassifier(
         model_name=cfg["student_model"],
         num_classes=cfg["num_classes"],
         pretrained=False,

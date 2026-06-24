@@ -1,50 +1,67 @@
-# ============ models/weather_efficientnet.py ============
-"""基于 timm 的天气分类模型，支持中间层特征提取用于知识蒸馏。"""
+# ============ models/weather_classifier.py ============
+"""基于 timm 的天气分类模型，支持中间层特征提取用于知识蒸馏。
+
+结构语义对齐 ConvNeXt V2 官方：
+  forward_features → forward_head(pre_logits=True) → 预训练 LayerNorm → Linear(num_classes)
+"""
 import timm
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-class WeatherEfficientNet(nn.Module):
+class WeatherClassifier(nn.Module):
     """
     通用 timm 天气分类器
 
-    使用 timm 加载预训练骨干，去除原始分类头，
-    替换为自定义分类器。通过 forward hook 捕获中间层特征，
-    用于知识蒸馏中的特征对齐。
+    使用 timm 加载预训练骨干，保留预训练最终 LayerNorm，
+    仅替换分类 Linear 为指定类别数。通过 forward hook 捕获
+    中间层特征，用于知识蒸馏中的特征对齐。
 
     Args:
         model_name: str — timm 模型名
         num_classes: int — 分类类别数
         pretrained: bool — 是否加载 ImageNet 预训练权重
+        drop_path_rate: float — stochastic depth rate (仅训练时生效)
     """
 
-    def __init__(self, model_name="efficientnet_b0", num_classes=6, pretrained=True):
+    def __init__(self, model_name="efficientnet_b0", num_classes=6,
+                 pretrained=True, drop_path_rate=0.0):
         super().__init__()
         self.model_name = model_name
-        # 去掉 timm 原始分类头和全局池化，保留空间特征图。
+
+        # 带完整 timm head 创建模型（含预训练 LayerNorm + 新 Linear）
         self.backbone = timm.create_model(
             model_name,
             pretrained=pretrained,
-            num_classes=0,
-            global_pool='',
-            features_only=False,
+            num_classes=num_classes,
+            drop_path_rate=drop_path_rate,
         )
 
+        # 仅对新分类 Linear 做小初始化（预训练 LayerNorm 原样保留）
+        self._init_head()
+
+        # 记录分类头输入维度
         self.num_features = self.backbone.num_features
-
-        # 自定义分类头
-        self.classifier = nn.Sequential(
-            nn.Dropout(0.2),
-            nn.Linear(self.num_features, num_classes),
-        )
 
         # 中间层特征存储
         self.intermediate_features = {}
         self._capture_features = False
         self._stage_info = self._resolve_stage_info()
-
         self._register_hooks()
+
+    def _init_head(self):
+        """截断正态 × 0.001 初始化新分类 Linear，偏置置零。"""
+        head = getattr(self.backbone, "head", None)
+        if head is None:
+            return
+        fc = getattr(head, "fc", getattr(head, "head", None))
+        if fc is None or not isinstance(fc, nn.Linear):
+            return
+        nn.init.trunc_normal_(fc.weight, std=0.02)
+        fc.weight.data.mul_(0.001)
+        if fc.bias is not None:
+            nn.init.zeros_(fc.bias)
 
     def _resolve_stage_info(self):
         """从 timm feature_info 解析各输出缩放层，按 reduction 去重。"""
@@ -96,6 +113,9 @@ class WeatherEfficientNet(nn.Module):
         """
         前向传播
 
+        路径：forward_features → forward_head(pre_logits=False)
+              即 空间特征 → GAP → 预训练 LayerNorm → Linear(num_classes)
+
         Args:
             x: Tensor (B,3,H,W)
             return_features: bool — 是否返回中间层特征（KD 时需要）
@@ -110,21 +130,20 @@ class WeatherEfficientNet(nn.Module):
         self._capture_features = return_features
 
         try:
-            # Backbone 前向
-            x = self.backbone.forward_features(x)
+            features = self.backbone.forward_features(x)
         finally:
             self._capture_features = False
 
-        # 全局平均池化
-        x = F.adaptive_avg_pool2d(x, (1, 1))
-        x = x.view(x.size(0), -1)
-
-        # 分类
-        logits = self.classifier(x)
+        logits = self.backbone.forward_head(features, pre_logits=False)
 
         if return_features:
             return logits, self.intermediate_features
         return logits
+
+    def forward_pre_logits(self, x):
+        """返回最终 LayerNorm 后的 embedding（用于分析预测熵等）。"""
+        features = self.backbone.forward_features(x)
+        return self.backbone.forward_head(features, pre_logits=True)
 
     def get_stage_info(self):
         """返回特征蒸馏使用的 stage 元数据副本。"""
