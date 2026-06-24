@@ -280,20 +280,32 @@ def benchmark_holdout(args):
         )
         input_name = session.get_inputs()[0].name
 
-        data_root = prepare_data()
-        full_dataset = ImageFolder(
-            data_root,
-            transform=get_val_transforms(
-                CONFIG["student_img_size"],
-                crop_pct=CONFIG["student_crop_pct"],
-            ),
-        )
-        _, val_indices = split_train_val_indices(
-            full_dataset.targets,
-            CONFIG["val_split"],
-            CONFIG["seed"],
-        )
-        eval_dataset = Subset(full_dataset, val_indices)
+        # 优先使用 --test-root（独立测试集），否则用旧版随机切分
+        test_root = getattr(args, "test_root", None)
+        if test_root and os.path.isdir(test_root):
+            eval_dataset = ImageFolder(
+                test_root,
+                transform=get_val_transforms(
+                    CONFIG["student_img_size"],
+                    crop_pct=CONFIG["student_crop_pct"],
+                ),
+            )
+            print(f"[数据] 使用独立测试集: {test_root}")
+        else:
+            data_root = prepare_data()
+            full_dataset = ImageFolder(
+                data_root,
+                transform=get_val_transforms(
+                    CONFIG["student_img_size"],
+                    crop_pct=CONFIG["student_crop_pct"],
+                ),
+            )
+            _, val_indices = split_train_val_indices(
+                full_dataset.targets,
+                CONFIG["val_split"],
+                CONFIG["seed"],
+            )
+            eval_dataset = Subset(full_dataset, val_indices)
         loader = DataLoader(
             eval_dataset,
             batch_size=args.batch_size,

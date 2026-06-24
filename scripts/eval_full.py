@@ -23,8 +23,6 @@ from sklearn.metrics import f1_score, classification_report, confusion_matrix
 from config import CONFIG
 from models.weather_classifier import WeatherClassifier
 from data.augmentations import get_val_transforms
-from data.dataset import prepare_data
-from utils.data_split import split_train_val_indices
 
 
 def main():
@@ -88,26 +86,28 @@ def main():
     model.load_state_dict(torch.load(args.checkpoint, weights_only=True, map_location=device))
     model.eval()
 
-    # 数据集
-    data_root = prepare_data()
-    full_dataset = ImageFolder(
-        data_root,
-        transform=get_val_transforms(img_size, crop_pct=crop_pct),
-    )
-    class_names = full_dataset.classes
-    print(f"Dataset: {len(full_dataset)} images, {len(class_names)} classes: {class_names}")
+    # 数据集：默认用测试集（Kaggle + 补充），--full 用训练+测试全集
+    from data.dataset import prepare_test_data, prepare_data
 
     if args.full:
-        eval_dataset = full_dataset
-        label = f"全量 {len(full_dataset)} 张"
+        data_root = prepare_data()
+        test_root = prepare_test_data()
+        # 合并两个 ImageFolder 的图片
+        from torch.utils.data import ConcatDataset
+        train_ds = ImageFolder(data_root, transform=get_val_transforms(img_size, crop_pct=crop_pct))
+        test_ds = ImageFolder(test_root, transform=get_val_transforms(img_size, crop_pct=crop_pct))
+        eval_dataset = ConcatDataset([train_ds, test_ds])
+        class_names = train_ds.classes
+        label = f"全量 {len(train_ds)}+{len(test_ds)}={len(eval_dataset)} 张"
     else:
-        _, eval_indices = split_train_val_indices(
-            full_dataset.targets,
-            cfg["val_split"],
-            cfg["seed"],
+        test_root = prepare_test_data()
+        eval_dataset = ImageFolder(
+            test_root,
+            transform=get_val_transforms(img_size, crop_pct=crop_pct),
         )
-        eval_dataset = Subset(full_dataset, eval_indices)
-        label = f"Val holdout {len(eval_indices)} 张（总 holdout={cfg['val_split']:.0%}）"
+        class_names = eval_dataset.classes
+        label = f"Test {len(eval_dataset)} 张"
+    print(f"Dataset: {len(eval_dataset)} images, {len(class_names)} classes: {class_names}")
 
     # Windows 全量评估需 num_workers=0（共享内存限制）
     nw = 0

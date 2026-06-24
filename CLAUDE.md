@@ -18,7 +18,7 @@ dew/rime/sandstorm/foggy/thundery 等不匹配 class_names 的类别自动跳过
 - **运行时环境**: Python 3.13.x | PyTorch 2.12.0+cu130 | CUDA
 - **虚拟环境**: `.venv/`（已在 `.gitignore` 中排除）
 - 开发方式：纯模块化 `.py` 文件，`main.ipynb` 作为 Jupyter 入口
-- 模块结构：`config.py`（超参数）→ `data/`（加载+增强）→ `models/`（timm骨干封装+蒸馏）→ `training/`（教师训练+蒸馏）→ `inference/`（ONNX导出+CPU推理）→ `utils/`（指标+日志）
+- 模块结构：`config.py`（超参数）→ `data/`（file_index 五步管线 + dataset 加载 + augmentations 增强）→ `models/`（timm骨干封装+蒸馏）→ `training/`（教师训练+蒸馏）→ `inference/`（ONNX导出+CPU推理）→ `utils/`（指标+日志）
 - **Windows 特别说明**：
   - **必须使用 PowerShell 运行命令**，不通过 Bash 执行 Python/系统操作
   - **运行 Python 前必须设置 `$env:PYTHONIOENCODING = 'utf-8'`**，避免 GBK 编码报错
@@ -36,7 +36,11 @@ dew/rime/sandstorm/foggy/thundery 等不匹配 class_names 的类别自动跳过
 | `scripts/benchmark_cpu_holdout.py` | CPU 受限环境 ONNX 端到端测速 + 推理评估（支持 2 核/8G 内存限制）               |
 | `scripts/collect_hard_samples.py`  | 教师模型错误分析：收集错分样本和低 margin 样本，输出 JSON + 分类图片           |
 | `tests/`                           | 单元测试（teacher_loss / artifacts / cpu_benchmark）                           |
-| `datasets/`                        | 导入的数据集，**只读**，通过 `prepare_data()` 复制到可写目录                   |
+| `data/file_index.py`               | 五步数据管线：扫描建指纹 → 分裂 → 平衡取整 → 移动 → 清理                     |
+| `datasets/`                        | 导入的数据集，**只读**，通过 `data/file_index.py` 扫描到 `_data/tmp/`          |
+| `_data/.skyeye_index.json`         | 全局指纹缓存（SHA-256 只算一次，二次运行 0.1s 命中）                           |
+| `_data/weather/train/`             | 训练集（去重后 ~34,700 张）                                                    |
+| `_data/weather/test/`              | 测试集（Kaggle + 补充 = 6,400 张，每类 1,600 均衡 15.6%）                     |
 | `results/`                         | 训练结果和模型检查点存放处                                                     |
 | `results/checkpoints/`             | 完整训练周期备份（默认保留最近 3 个，可用于中断续训）                          |
 | `results/tb_results/`              | TensorBoard 日志存放处                                                         |
@@ -47,42 +51,57 @@ dew/rime/sandstorm/foggy/thundery 等不匹配 class_names 的类别自动跳过
 | `docs/competition-faq.md`          | 比赛 FAQ                                                                       |
 | `app_spec.yml`                     | 定义模型输入输出，用于部署服务（待创建）                                       |
 
-## 已导入的数据集
+## 数据管线
 
-`datasets/<hash>/weather_classification/` — 6 类 × 各 10,000 张 = 共 **60,000 张**天气图片，按类别分目录存放：
+### 架构（`data/file_index.py` 五步管线）
 
-| 目录        | 数量   | 中文 | 加载状态 |
-| ----------- | ------ | ---- | -------- |
-| `cloudy/`   | 10,000 | 多云 | ✓        |
-| `rainy/`    | 10,000 | 雨天 | ✓        |
-| `snowy/`    | 10,000 | 雪天 | ✓        |
-| `sunny/`    | 10,000 | 晴天 | ✓        |
-| `foggy/`    | 10,000 | 雾霾 | ⏭ 跳过   |
-| `thundery/` | 10,000 | 雷暴 | ⏭ 跳过   |
-
-> `haze` 目录通过 `class_aliases` 映射到 `foggy` 后再跳过（foggy 不在 class_names 中）。
-> 当前实际参与训练：4 类 × 10,000 = **40,000** 张。
-
-`config.py` 中 `data_roots: "auto"` 自动扫描 `datasets/` 下的 `weather_classification/`，`prepare_data()` 复制到可写目录 `_data/weather/`。
-
-**类名匹配规则**（见 `data/dataset._auto_class_map`）：
-1. 精确匹配 `class_names` → 直接加载
-2. 命中 `class_aliases` 且目标在 `class_names` → 映射后加载
-3. 模糊匹配（小写一致）→ 自动关联
-4. 以上都不匹配 → 保留原名，下游 `_iter_class_dirs` 自动跳过
-
-```python
-"class_names": sorted(["cloudy", "rainy", "snowy", "sunny", "other"]),
-"skip_classes": ["other"],
-"class_aliases": {
-    "cloud": "cloudy",
-    "rain": "rainy",
-    "snow": "snowy",
-    "sun": "sunny",
-},
+```
+[1] build:   datasets → _data/tmp/<source>/<class>/ + .skyeye_index.json (SHA-256)
+[2] split:   按源名分 train/test，过滤无关类
+[3] balance: test 取整 ceil(100)，train 取整 floor(100)，多余丢弃
+[4] move:    按列表移动 → _data/weather/train/ + test/
+[5] clean:   删除 _data/tmp/
 ```
 
-> 不在 `class_names` 中的源类（foggy, thundery, dew, rime, sandstorm, frost 等）**不改名、不加载**，维持原样跳过。
+缓存：`.skyeye_index.json` 记录每张图片的 SHA-256、来源、状态。源文件不变则跳过扫描（二次运行 0.1s）。
+
+### 训练集
+
+`datasets/<hash>/weather_classification/` — 4 类 × 10,000 张，去重后 **~34,700** 张：
+
+| 目录      | 数量   | 中文 |
+| --------- | ------ | ---- |
+| `cloudy/` | 10,000 | 多云 |
+| `rainy/`  | 10,000 | 雨天 |
+| `snowy/`  | 10,000 | 雪天 |
+| `sunny/`  | 10,000 | 晴天 |
+
+> `haze`/`foggy`/`thundery` 不在 `class_names` → 跳过
+
+### 测试集（Kaggle 外部数据源）
+
+| 数据集 | 文件数 | 可用 |
+| ----- | ------ | ---- |
+| rome-weather-classification | 200 | 197 |
+| pratik2901 multiclass | 768 | 747 |
+| vijaygiitk multiclass | 850 | 85* |
+| jehanbhathena weather-dataset | 1,147 | 1,130 |
+
+> *vijaygiitk 与 pratik2901 大量重叠（Kaggle 镜像数据集）
+
+最终测试集：**6,400** 张（每类 1,600 均衡，15.6%），Kaggle 不足部分从训练集按比例补充。
+
+### 类名匹配
+
+`class_aliases`（训测共用）统一映射：
+
+```python
+"class_aliases": {
+    "cloud": "cloudy", "rain": "rainy", "snow": "snowy", "sun": "sunny",
+    "Cloudy": "cloudy", "Rainy": "rainy", "Snowy": "snowy", "Sunny": "sunny",
+    "Rain": "rainy", "Shine": "sunny", "shine": "sunny",
+},
+```
 
 ## 常用命令
 
@@ -167,7 +186,7 @@ python -m pytest tests/ -v
 - 预训练模型下载已配置 HF 镜像：`config.py` 中 `HF_ENDPOINT=https://hf-mirror.com`
 - 训练结果务必指定输出到 `results/` 目录
 - `.venv/` 是本地虚拟环境目录（已在 `.gitignore` 中排除）
-- `_data/` 是数据集合并可写目录（已在 `.gitignore` 中排除）
+- `_data/` 是数据管线产物：`.skyeye_index.json`（全局指纹）+ `weather/train/` + `weather/test/`（已在 `.gitignore` 中排除）
 - **Windows**：`num_workers=0`，避免 IPC 共享内存压力
 - **Windows**：`fp16`/BF16 混合精度仅在 CUDA 上生效，CPU 训练自动跳过
 - BF16 autocast 用于训练（RTX 5070 原生支持，无需 GradScaler）

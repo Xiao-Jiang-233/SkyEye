@@ -30,8 +30,6 @@ from tqdm import tqdm
 from config import CONFIG
 from models.weather_classifier import WeatherClassifier
 from data.augmentations import get_val_transforms
-from data.dataset import prepare_data
-from utils.data_split import split_train_val_indices
 
 
 def softmax(logits: np.ndarray) -> np.ndarray:
@@ -67,29 +65,30 @@ def collect_samples(checkpoint_path, margin_threshold, output_dir, top_n, use_fu
     print(f"Model loaded ({sum(p.numel() for p in model.parameters()):,} params)")
 
     # ========== 2. 准备数据 ==========
-    data_root = prepare_data()
-    full_dataset = ImageFolder(
-        data_root,
-        transform=get_val_transforms(
-            CONFIG["teacher_img_size"],
-            crop_pct=CONFIG["teacher_crop_pct"],
-        ),
-    )
-    class_names = full_dataset.classes
-    print(f"Dataset: {len(full_dataset)} images, classes: {class_names}")
+    from data.dataset import prepare_test_data, prepare_data
 
     if use_full:
-        eval_dataset = full_dataset
-        label = f"Full dataset ({len(full_dataset)} images)"
-        batch_size = CONFIG["teacher_batch_size"]
+        train_root = prepare_data()
+        test_root = prepare_test_data()
+        from torch.utils.data import ConcatDataset
+        train_ds = ImageFolder(train_root, transform=get_val_transforms(
+            CONFIG["teacher_img_size"], crop_pct=CONFIG["teacher_crop_pct"]))
+        test_ds = ImageFolder(test_root, transform=get_val_transforms(
+            CONFIG["teacher_img_size"], crop_pct=CONFIG["teacher_crop_pct"]))
+        eval_dataset = ConcatDataset([train_ds, test_ds])
+        class_names = train_ds.classes
+        label = f"Full dataset ({len(eval_dataset)} images)"
     else:
-        _, eval_indices = split_train_val_indices(
-            full_dataset.targets, CONFIG["val_split"], CONFIG["seed"],
+        test_root = prepare_test_data()
+        eval_dataset = ImageFolder(
+            test_root,
+            transform=get_val_transforms(
+                CONFIG["teacher_img_size"], crop_pct=CONFIG["teacher_crop_pct"]),
         )
-        eval_dataset = Subset(full_dataset, eval_indices)
-        label = f"Holdout ({len(eval_dataset)} samples, {CONFIG['val_split']:.0%} split)"
-        batch_size = CONFIG["teacher_batch_size"]
-
+        class_names = eval_dataset.classes
+        label = f"Test set ({len(eval_dataset)} images)"
+    batch_size = CONFIG["teacher_batch_size"]
+    print(f"Dataset: {len(eval_dataset)} images, classes: {class_names}")
     print(f"Evaluation set: {label}")
 
     # 全量模式使用更大 batch 加速（避免显存溢出）
