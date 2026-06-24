@@ -17,7 +17,7 @@ import torch
 from sklearn.metrics import confusion_matrix, f1_score
 from torch.utils.data import DataLoader, Subset
 from torchvision.datasets import ImageFolder
-from tqdm.auto import tqdm
+from tqdm import tqdm
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
