@@ -12,7 +12,6 @@ from models.distill_wrapper import (
     decoupled_kd_loss,
 )
 from training.train_teacher import (
-    EMA,
     _create_teacher_optimizer,
     _create_teacher_scheduler,
     _get_num_layer_for_convnext,
@@ -279,7 +278,7 @@ class DKDLossTests(unittest.TestCase):
 
 class TrainingTimelineTests(unittest.TestCase):
     def test_teacher_timeline_is_consistent(self):
-        self.assertEqual(CONFIG["teacher_epochs"], 20)
+        self.assertEqual(CONFIG["teacher_epochs"], 8)
         self.assertEqual(CONFIG["teacher_warmup_epochs"], 2)
         self.assertLess(
             CONFIG["teacher_warmup_epochs"],
@@ -287,7 +286,7 @@ class TrainingTimelineTests(unittest.TestCase):
         )
 
     def test_student_timeline_is_consistent(self):
-        self.assertEqual(CONFIG["kd_epochs"], 20)
+        self.assertEqual(CONFIG["kd_epochs"], 12)
         self.assertEqual(CONFIG["kd_lr_warmup_epochs"], 2)
         self.assertEqual(CONFIG["dkd_warmup_epochs"], 4)
         self.assertEqual(
@@ -370,22 +369,22 @@ class LayerIndexAssignmentTests(unittest.TestCase):
 
 
 class TeacherSchedulerTests(unittest.TestCase):
-    def test_20_epoch_batch8_has_4250_steps_per_epoch(self):
-        """20 epoch × batch 8 → 34000 / 8 = 4250 steps/epoch"""
-        steps_per_epoch = 4250
+    def test_8_epoch_batch16_has_238_steps_per_epoch(self):
+        """8 epoch x batch 16 → ~3800 / 16 ≈ 238 steps/epoch"""
+        steps_per_epoch = 238
         total_ep = CONFIG["teacher_epochs"]
         warmup_ep = CONFIG["teacher_warmup_epochs"]
 
-        self.assertEqual(total_ep, 20)
+        self.assertEqual(total_ep, 8)
         self.assertEqual(warmup_ep, 2)
 
         total_steps = total_ep * steps_per_epoch
         warmup_steps = warmup_ep * steps_per_epoch
         cosine_steps = total_steps - warmup_steps
 
-        self.assertEqual(total_steps, 85000)
-        self.assertEqual(warmup_steps, 8500)
-        self.assertEqual(cosine_steps, 76500)
+        self.assertEqual(total_steps, 1904)
+        self.assertEqual(warmup_steps, 476)
+        self.assertEqual(cosine_steps, 1428)
 
         min_lr = CONFIG["teacher_min_lr"]
         base_lr = CONFIG["teacher_lr"]
@@ -416,43 +415,18 @@ class TeacherLossStrategyTests(unittest.TestCase):
         self.assertIsInstance(criterion, nn.CrossEntropyLoss)
         self.assertEqual(criterion.label_smoothing, 0.0)
 
-
-class EMATests(unittest.TestCase):
-    def test_update_uses_configured_decay(self):
-        model = nn.Linear(2, 1, bias=False)
-        with torch.no_grad():
-            model.weight.zero_()
-        ema = EMA(model, decay=0.9)
-
-        with torch.no_grad():
-            model.weight.fill_(1.0)
-        ema.update(model)
-
-        torch.testing.assert_close(
-            ema.shadow["weight"],
-            torch.full_like(model.weight, 0.1),
+    def test_criterion_with_class_weight(self):
+        weight = torch.tensor([0.5, 3.0, 3.0, 0.5], dtype=torch.float32)
+        criterion = _make_criterion(
+            {"label_smoothing": 0.1},
+            self.device,
+            class_weight=weight,
         )
 
-    def test_apply_and_restore_preserve_training_weights(self):
-        model = nn.Linear(2, 1, bias=False)
-        with torch.no_grad():
-            model.weight.zero_()
-        ema = EMA(model, decay=0.5)
-
-        with torch.no_grad():
-            model.weight.fill_(1.0)
-        ema.update(model)
-        ema.apply_shadow(model)
-        torch.testing.assert_close(
-            model.weight,
-            torch.full_like(model.weight, 0.5),
-        )
-
-        ema.restore(model)
-        torch.testing.assert_close(
-            model.weight,
-            torch.ones_like(model.weight),
-        )
+        self.assertIsInstance(criterion, nn.CrossEntropyLoss)
+        self.assertEqual(criterion.label_smoothing, 0.1)
+        self.assertIsNotNone(criterion.weight)
+        torch.testing.assert_close(criterion.weight, weight)
 
 
 class EvaluationTests(unittest.TestCase):

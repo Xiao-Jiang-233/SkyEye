@@ -38,6 +38,8 @@ CONFIG = {
     #           datasets/ 根级的 .zip 文件不会被扫到（它们属于测试集）
     "train_data_root": "auto",
     "train_writable_root": "_data/weather/train",  # 训练集缓存目录（仅 weather_classification/）
+    # 平台数据集（比赛提交用），设置后蒸馏自动使用 stratified split + class_weight
+    "platform_data_root": "datasets/官方数据集",
     # 类名别名表：源目录名 → 标准 class_names（训测共用）
     "class_aliases": {
         "cloud": "cloudy", "rain": "rainy", "snow": "snowy", "sun": "sunny",
@@ -57,41 +59,50 @@ CONFIG = {
     "skip_classes": ["other"],
     # active_class_names = class_names - skip_classes，模型实际输出的类别（推理/偏差必须用这个）
     "teacher_img_size": 384,
-    "student_img_size": 384,
-    "teacher_batch_size": 6,
-    "kd_batch_size": 8,
+    "student_img_size": 224,
+    "teacher_batch_size": 16,
+    "kd_batch_size": 20,
     "teacher_crop_pct": 1.0,
     "student_crop_pct": 1.0,
     # val_split 已废弃 — 训练/测试使用独立数据源，不再随机切分验证集
 
     # ---- 教师模型 ----
-    "teacher_model": "convnextv2_base.fcmae_ft_in22k_in1k_384",
+    "teacher_model": "convnextv2_base.fcmae_ft_in22k_in1k",
     "teacher_pretrained": True,
-    "teacher_epochs": 20,           # 20 epoch warmup+cosine
+    "teacher_epochs": 10,            # 10 epoch warmup+cosine（E8 峰值，10 轮留余量防过拟合）
     "teacher_lr": 3e-5,             # 骨干顶层峰值 LR
     "teacher_head_lr": 1.5e-4,      # 分类头峰值 LR（小初始化配合，备选 3e-4）
     "teacher_weight_decay": 0.05,   # 对齐官方 ConvNeXt V2 finetune
     "teacher_warmup_epochs": 2,     # 0.1× → 1.0× 线性 warmup（10% 比例）
     "teacher_min_lr": 1e-6,         # Cosine 退火下限
-    "teacher_layer_decay": 0.6,     # group-wise 逐层 LR 衰减（输入 → 输出递增）
-    "teacher_drop_path_rate": 0.1,  # Stochastic Depth（官方 Base 默认）
+    "teacher_layer_decay": 0.8,     # 释放底层 LR，学习雨丝/水渍细粒度纹理（Rainy 突破关键）
+    "teacher_drop_path_rate": 0.3,  # Stochastic Depth（强化正则，延缓过拟合拐点）
+    "teacher_betas": [0.9, 0.99],   # 短二阶矩窗口，小数据集加速梯度适应（v2 实战最高配置）
+    "teacher_class_weight": {"cloudy": 0.58, "rainy": 3.5, "snowy": 2.99, "sunny": 0.63},  # 手动加权，Rainy 3.5 加大错分惩罚
+    "teacher_random_erasing_prob": 0.25,  # 强制模型关注局部纹理（雨丝/水渍），区分 Cloudy↔Rainy
 
     # ---- 知识蒸馏 ----
-    "student_model": "convnextv2_tiny.fcmae_ft_in22k_in1k_384",
-    "dkd_temperature": 4.0,
+    "student_model": "convnextv2_tiny.fcmae_ft_in22k_in1k",
+    "student_drop_path_rate": 0.1,   # Tiny 29M 在 3.2k 训练集防止过拟合（教师 0.3，学生减半）
+    "dkd_temperature": 3.0,           # 降温让类间软标签更锐利（Cloudy↔Rainy 细微差异更显著）
     "dkd_alpha": 1.0,                    # Target Class KD 权重
-    "dkd_beta": 4.0,                     # Non-Target Class KD 权重（消融最优: Beta=4 → Macro F1=0.8644）
+    "dkd_beta": 8.0,                     # NCKD 权重，对齐 mdistiller 官方默认
     "dkd_weight": 1.0,
     "dkd_ce_weight": 1.0,
     "dkd_warmup_epochs": 4,         # DKD 权重 0.25→0.5→0.75→1.0
-    "kd_feature_weight": 0.05,           # 中间层特征损失权重（消融最优: 0.05, T=4, Beta=4）
-    "feature_schedule": "warmup_decay",       # feature 权重调度: "constant" | "warmup" | "decay" | "warmup_decay"
+    "kd_feature_weight": 0.5,            # 中间层特征损失权重（L2 归一化后 ∈ [0,2]；LLRD 稳定底层后放心加大特征对齐）
+    "feature_schedule": "constant",       # feature 权重恒定，让学生充分吸收教师特征
+    "kd_randaug_magnitude": 12,       # RandAugment 强度（小数据 4.1k 加强正则）
+    "kd_random_erasing_prob": 0.25,   # RandomErasing 强制学生关注雨丝/水渍局部纹理（对齐教师训练）
     "kd_feature_reductions": [8, 16, 32],
-    "kd_epochs": 20,
-    "kd_lr": 3e-4,
-    "kd_weight_decay": 1e-4,        # 蒸馏 AdamW 正则化
+    "kd_epochs": 12,      # 平台数据 3.8k，Step Cosine 精细调度
+    "kd_lr": 1e-4,       # 骨干顶层峰值 LR（LLRD 下逐层衰减，底层自动降速）
+    "kd_head_lr": 1.5e-4,           # 分类头 LR（小初始化，需更高 LR 快速收敛）
+    "kd_layer_decay": 0.8,          # Student LLRD 逐层衰减系数（保护 ImageNet 预训练底层）
+    "kd_weight_decay": 0.05,        # ConvNeXt 标准 WD，防止 3.2k 小数据过拟合
     "kd_lr_warmup_epochs": 2,       # Student LR warmup，占总轮数 10%
-    "grad_clip_max_norm": 5.0,       # 梯度裁剪阈值（官方建议 5.0；若从不触发可关闭）
+    "kd_min_lr": 1e-6,             # Cosine 退火下限，帮助末期精细打磨
+    "grad_clip_max_norm": 3.0,       # 收紧梯度裁剪，保护底层特征（5.0 导致 200+ 尖峰）
 
 
     # ---- 通用 ----
@@ -109,9 +120,15 @@ CONFIG = {
     "training_backup_keep": 3,      # 完整备份滚动保留份数
     "teacher_resume_backup": None,  # e.g. results/checkpoints/teacher/teacher_backup_epoch_08.pth
     "distill_resume_backup": None,  # e.g. results/checkpoints/distill/distill_backup_epoch_08.pth
-    "label_smoothing": 0.0,      # MixUp 已提供软标签正则，避免重复平滑
-    "mixup_alpha": 0.1,            # 消融实验最优；降低不自然天气混合，0.0=关闭
-    "ema_decay": 0.9999,           # 官方推荐；batch 16×2125 step/epoch → 半衰期 ≈3.3 epoch
+    # LabelSmoothing: 教师用 teacher_label_smoothing；蒸馏用 label_smoothing（必须为 0）
+    "teacher_label_smoothing": 0.1,  # 教师训练软化标签，防过自信
+    "label_smoothing": 0.0,          # 蒸馏关闭，Label Smoothing 会破坏硬标签梯度信号
+    # MixUp: 教师训练用 teacher_mixup_alpha；蒸馏用 mixup_alpha（设为 0 关闭）
+    "teacher_mixup_alpha": 0.2,   # 教师训练 MixUp 强度（线性插值增强，强力抑制过拟合）
+    "mixup_off_epoch": 7,            # Epoch >= 7 关闭 MixUp，消除极端混合样本引发梯度尖峰
+    "mixup_alpha": 0.0,            # 蒸馏 MixUp（5k 小数据 + 天气分类不适合，保持关闭）
+    "mixup_warmup_epochs": 2,    # MixUp 预热，前 N epoch 不混合（打基础）
+    # EMA 已移除 — 35k 均衡数据 + 短训练（<15 Epoch）场景下 Raw 权重始终优于 EMA
 
     # ---- 推理 ----
     "inference_device": "cpu",           # 比赛评测用 CPU 推理

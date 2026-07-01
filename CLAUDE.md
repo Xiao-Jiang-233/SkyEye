@@ -6,9 +6,9 @@ This file provides guidance to AI coding assistants (Claude Code / Codex) when w
 
 项目名：**SkyEye**，天气图片分类任务。`class_names` 共 5 类，当前训练 4 类（`skip_classes: ["other"]`）。
 dew/rime/sandstorm/foggy/thundery 等不匹配 class_names 的类别自动跳过，不加载不更名。
-技术方案：ConvNeXt V2 Base@384（教师）→ DKD + 多尺度特征蒸馏 → ConvNeXt V2 Tiny@384（学生）→ ONNX FP32。
+技术方案：ConvNeXt V2 Base@384（教师）→ 跨分辨率 DKD + 多尺度特征蒸馏 → ConvNeXt V2 Tiny@224（学生）→ ONNX FP32。
 比赛约束：GPU 训练 → CPU 推理，推理总时限 70 分钟（训练本地不限时）。评分 Macro F1 × 100，同分按推理速度排名。规则详见 [docs/competition-rules.md](docs/competition-rules.md) 和 [docs/competition-faq.md](docs/competition-faq.md)。
-历史最佳：ConvNeXt V2 Base 教师 Macro F1 0.9267 / Acc 92.72%；MobileNetV4 蒸馏学生 Macro F1 0.8635。当前目标：ConvNeXt V2 Base→Tiny 蒸馏，学生目标 >0.8685。
+历史最佳：ConvNeXt V2 Base 教师 Macro F1 0.9345；ConvNeXt V2 Tiny 蒸馏学生 Macro F1 0.9527（学生超越教师）。
 
 ## 开发环境
 
@@ -147,34 +147,46 @@ python -m pytest tests/ -v
 
 ### 教师模型优化组合
 
-单阶段 Cosine 训练，共 20 epoch，无 SAM。Per-step Warmup(2ep) → Cosine(18ep, eta_min=1e-6)，LLRD layer_decay=0.6。对齐 ConvNeXt V2 官方 finetune 风格，无 DRW 过采样、无阶段分割。
+单阶段 Cosine 训练，共 10 epoch，无 SAM、无 EMA。Per-step Warmup(2ep) → Cosine(8ep, eta_min=1e-6)，LLRD layer_decay=0.8。对齐 ConvNeXt V2 官方 finetune 风格，无 DRW 过采样、无阶段分割。
 
 | 策略          | 参数                                         | 说明                                                                 |
 | ------------- | -------------------------------------------- | -------------------------------------------------------------------- |
 | 分类头        | GAP → LayerNorm → Linear(init×0.001)         | 保留预训练 LayerNorm，小初始化新 FC（pre_logits=False）              |
-| LLRD          | layer_decay=0.6, head_lr=1.5e-4, min_lr=1e-6 | group-wise 逐层衰减，stem→head 渐进放权；norm/bias 不做 weight decay |
-| Per-step 调度 | Warmup(2ep) → Cosine(18ep)                   | 所有参数组共享倍率，替代 epoch 级调度                                |
-| CrossEntropy  | label smoothing=0                            | 四类均衡；避免 Focal 放大冲突标签                                    |
-| MixUp         | α=0.1                                        | 唯一软标签正则；消融实验最优；CutMix=0, RandomErasing=0              |
-| EMA           | decay=0.9999                                 | 半衰期约 3.3 epoch；每步更新，每轮同时验证 raw + EMA 并选优          |
-| DropPath      | 0.1                                          | Stochastic Depth（官方 Base 默认值）                                 |
+| LLRD          | layer_decay=0.8, head_lr=1.5e-4, min_lr=1e-6 | 13 层分组逐层衰减，stem→head 渐进放权；norm/bias 不做 weight decay   |
+| Per-step 调度 | Warmup(2ep) → Cosine(8ep)                    | 所有参数组共享倍率，替代 epoch 级调度                                |
+| CrossEntropy  | label_smoothing=0.1                          | 软化标签防过自信；配合手动 class_weight 补偿少数类                   |
+| MixUp         | α=0.2, warmup 2ep, off at epoch 7            | 动态 MixUp：前期抹平决策边界，后期依赖硬标签精细收敛                 |
+| DropPath      | 0.3                                          | Stochastic Depth（强化正则，延缓过拟合拐点）                         |
 | Weight Decay  | 0.05                                         | 对齐官方 ConvNeXt V2 finetune                                        |
 | BF16 AMP      | autocast + clip_grad                         | RTX 5070 原生支持，无需 GradScaler                                   |
-| Grad Clip     | 5.0                                          | 官方建议值；若从不触发可考虑关闭                                     |
+| Grad Clip     | 3.0                                          | 收紧裁剪，保护底层特征                                               |
+| Class Weight  | {"cloudy": 0.58, "rainy": 3.5, ...}          | 手动逆频率加权，Rainy 3.5 加大错分惩罚                               |
+| Random Erasing| prob=0.25                                    | 强制模型关注局部纹理（雨丝/水渍），区分 Cloudy↔Rainy                 |
+| Betas         | [0.9, 0.99]                                  | 短二阶矩窗口，小数据集加速梯度适应                                   |
+| Channels Last | True                                         | NHWC 内存格式 → tensor core 吞吐 +10-20%                             |
 
-当前架构为 ConvNeXt V2 Base@384 → ConvNeXt V2 Tiny@384，KD 特征按 reduction `4/8/16/32` 对齐所有 4 个 Stage。旧 ConvNeXt V1 / MobileNetV4 checkpoint 与训练备份均不兼容，必须重新训练。
+> EMA 已移除 — 35k 均衡数据 + 短训练（<15 Epoch）场景下 Raw 权重始终优于 EMA。
 
-学生先蒸馏 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 4×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加固定权重 `0.05` 的多尺度特征 MSE（reductions 4/8/16/32）。教师学生同为 384 输入，无需分辨率插值。最佳学生按 Val Macro F1 选择。
+当前架构为 ConvNeXt V2 Base@384 → ConvNeXt V2 Tiny@224（**跨分辨率 KD**，Teacher384Wrapper 将学生 224 输入上采样到 384）。KD 特征按 reduction `8/16/32` 对齐 3 个 Stage。旧 ConvNeXt V1 / MobileNetV4 checkpoint 与训练备份均不兼容，必须重新训练。
+
+蒸馏默认使用**平台数据集** (`datasets/官方数据集/`) stratified split 15% val + 逆频率 class_weight；若目录不存在则回退到 SkyEye 五步管线。
+
+学生蒸馏 12 轮，LLRD layer_decay=0.8，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 8×NCKD)`，温度 `T=3.0`，前 4 epoch 线性升权；另加固定权重 `0.5` 的多尺度特征 MSE（L2 归一化，reductions 8/16/32）。学生 LLRD+proj 使用 Step-level Warmup(2ep)→Cosine(10ep)。最佳学生按 Val Macro F1 选择。
 
 ### 已知经验
 
 - **SAM 对该任务无效**：SAM rho=0.05 导致 Macro F1 从 0.8931 跌到 0.8744，已移除
-- **cloudy 是唯一瓶颈**：4 类 holdout 下 cloudy F1=0.8547（正确率 83.1%），其他三类 >0.91。主要混淆：cloudy↔rainy（雨后积水特征）、cloudy↔sunny
-- **模型严重过自信**：91% 样本 margin>0.99，437 个 holdout 错误中 427 个为高置信错分。教师 softmax 总是有峰值，从不输出均匀分布
+- **EMA 对该任务无效**：35k 均衡数据 + 短训练（<15 Epoch）场景下 Raw 权重始终优于 EMA，已移除
+- **cloudy 是唯一瓶颈**：主要混淆 cloudy↔rainy（雨后积水特征）、cloudy↔sunny
+- **模型严重过自信**：91% 样本 margin>0.99，教师 softmax 总是有峰值，从不输出均匀分布
 - **标签噪声很少**：全量 40k 中仅约 200 张可疑标签错误（Tier 1+2），不到 0.5%
-- **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm / Layer-wise LR；每轮同时验证 raw + EMA，并按 EMA Macro F1 选择最佳 checkpoint
-- **蒸馏训练指标口径**：训练侧记录 Objective/KD/Feature loss；验证侧记录同口径 loss + F1/Acc，最佳学生按 `Val Macro F1` 选择
-- **教师直接部署不可行**：教师模型 ONNX 体积大、CPU 推理慢，超比赛 70 分钟限制。蒸馏到轻量学生模型（ConvNeXt V2 Tiny@384）是必须的
+- **学生超越教师**：蒸馏学生 F1 0.9527 > 教师 0.9345，跨分辨率 + DKD（β=8.0）+ 加强特征权重 0.5 组合高效
+- **动态 MixUp 有效**：前期 α=0.2 + warmup 2ep + off epoch 7 消除后期梯度尖峰
+- **手动 class_weight 有效**：Rainy 3.5 权重显著提升 recall 而不牺牲其他类
+- **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm / Layer-wise LR；每轮验证 raw 权重，按 Val Macro F1 选择最佳 checkpoint
+- **蒸馏训练指标口径**：训练侧记录 Objective/KD(含 TCKD/NCKD)/Feature loss；验证侧记录同口径 loss + F1/Acc + per-class F1 + 混淆率。最佳学生按 `Val Macro F1` 选择
+- **教师直接部署不可行**：教师模型 ONNX 体积大、CPU 推理慢，超比赛 70 分钟限制。蒸馏到轻量学生模型（ConvNeXt V2 Tiny@224）是必须的
+- **两种蒸馏数据模式**：平台数据集（stratified split + class_weight）或 SkyEye 五步管线（向后兼容）
 
 ## 注意事项
 
@@ -195,7 +207,8 @@ python -m pytest tests/ -v
 - ONNX 自动加载前必须通过 manifest 校验（checkpoint 哈希、类别、架构、输入尺寸）
 - `active_class_names` = `class_names` - `skip_classes`，推理/ONNX 构建必须用此而非 `class_names`（否则维度错位）
 - 教师模型最终保存到 `results/teacher_best.pth`（训练周期备份在 `results/checkpoints/teacher/`）
-- 学生蒸馏最优保存到 `results/student_best.pth`
+- 学生蒸馏最优保存到 `results/student_best.pth`（训练周期备份在 `results/checkpoints/distill/`）
+- 蒸馏默认使用 `platform_data_root`（`datasets/官方数据集/`）stratified split；不存在则回退 SkyEye 五步管线
 - **NotebookEdit**：`git checkout`/`git stash` 后需先重新 `Read` notebook，否则会报 "modified since read" 错误
 - **nn.Module 损失函数**：带 buffer 的损失需 `.to(device)`，`register_buffer` 确保 buffer 随 module 移动
 - **分批 commit**：同一文件跨批次改动交织时，`git add -p` 处理不了。正确方式：备份最终状态 → reset → 逐批手动编辑 → 逐批 commit

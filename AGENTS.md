@@ -6,9 +6,9 @@ This file provides guidance to AI coding assistants (Claude Code / Codex) when w
 
 项目名：**SkyEye**，天气图片分类任务。`class_names` 共 5 类，当前训练 4 类（`skip_classes: ["other"]`）。
 dew/rime/sandstorm/foggy/thundery 等不匹配 class_names 的类别自动跳过，不加载不更名。
-技术方案：ConvNeXt V2 Base@384（教师）→ DKD + 多尺度特征蒸馏 → ConvNeXt V2 Tiny@384（学生）→ ONNX FP32。
+技术方案：ConvNeXt V2 Base@384（教师）→ 跨分辨率 DKD + 多尺度特征蒸馏 → ConvNeXt V2 Tiny@224（学生）→ ONNX FP32。
 比赛约束：GPU 训练 → CPU 推理，推理总时限 70 分钟（训练本地不限时）。评分 Macro F1 × 100，同分按推理速度排名。规则详见 [docs/competition-rules.md](docs/competition-rules.md) 和 [docs/competition-faq.md](docs/competition-faq.md)。
-历史最佳：ConvNeXt V2 Base 教师 Macro F1 0.9267 / Acc 92.72%；MobileNetV4 蒸馏学生 Macro F1 0.8635。当前目标：ConvNeXt V2 Base→Tiny 蒸馏，学生目标 >0.8685。
+历史最佳：ConvNeXt V2 Base 教师 Macro F1 0.9345；ConvNeXt V2 Tiny 蒸馏学生 Macro F1 0.9527（学生超越教师）。
 
 ## 开发环境
 
@@ -18,7 +18,7 @@ dew/rime/sandstorm/foggy/thundery 等不匹配 class_names 的类别自动跳过
 - **运行时环境**: Python 3.13.x | PyTorch 2.12.0+cu130 | CUDA
 - **虚拟环境**: `.venv/`（已在 `.gitignore` 中排除）
 - 开发方式：纯模块化 `.py` 文件，`main.ipynb` 作为 Jupyter 入口
-- 模块结构：`config.py`（超参数）→ `data/`（加载+增强）→ `models/`（timm骨干封装+蒸馏）→ `training/`（教师训练+蒸馏）→ `inference/`（ONNX导出+CPU推理）→ `utils/`（指标+日志）
+- 模块结构：`config.py`（超参数）→ `data/`（file_index 五步管线 + dataset 加载 + augmentations 增强）→ `models/`（timm骨干封装+蒸馏）→ `training/`（教师训练+蒸馏）→ `inference/`（ONNX导出+CPU推理）→ `utils/`（指标+日志）
 - **Windows 特别说明**：
   - **必须使用 PowerShell 运行命令**，不通过 Bash 执行 Python/系统操作
   - **运行 Python 前必须设置 `$env:PYTHONIOENCODING = 'utf-8'`**，避免 GBK 编码报错
@@ -36,7 +36,11 @@ dew/rime/sandstorm/foggy/thundery 等不匹配 class_names 的类别自动跳过
 | `scripts/benchmark_cpu_holdout.py` | CPU 受限环境 ONNX 端到端测速 + 推理评估（支持 2 核/8G 内存限制）               |
 | `scripts/collect_hard_samples.py`  | 教师模型错误分析：收集错分样本和低 margin 样本，输出 JSON + 分类图片           |
 | `tests/`                           | 单元测试（teacher_loss / artifacts / cpu_benchmark）                           |
-| `datasets/`                        | 导入的数据集，**只读**，通过 `prepare_data()` 复制到可写目录                   |
+| `data/file_index.py`               | 五步数据管线：扫描建指纹 → 分裂 → 平衡取整 → 移动 → 清理                     |
+| `datasets/`                        | 导入的数据集，**只读**，通过 `data/file_index.py` 扫描到 `_data/tmp/`          |
+| `_data/.skyeye_index.json`         | 全局指纹缓存（SHA-256 只算一次，二次运行 0.1s 命中）                           |
+| `_data/weather/train/`             | 训练集（去重后 ~34,700 张）                                                    |
+| `_data/weather/test/`              | 测试集（Kaggle + 补充 = 6,400 张，每类 1,600 均衡 15.6%）                     |
 | `results/`                         | 训练结果和模型检查点存放处                                                     |
 | `results/checkpoints/`             | 完整训练周期备份（默认保留最近 3 个，可用于中断续训）                          |
 | `results/tb_results/`              | TensorBoard 日志存放处                                                         |
@@ -47,42 +51,57 @@ dew/rime/sandstorm/foggy/thundery 等不匹配 class_names 的类别自动跳过
 | `docs/competition-faq.md`          | 比赛 FAQ                                                                       |
 | `app_spec.yml`                     | 定义模型输入输出，用于部署服务（待创建）                                       |
 
-## 已导入的数据集
+## 数据管线
 
-`datasets/<hash>/weather_classification/` — 6 类 × 各 10,000 张 = 共 **60,000 张**天气图片，按类别分目录存放：
+### 架构（`data/file_index.py` 五步管线）
 
-| 目录        | 数量   | 中文 | 加载状态 |
-| ----------- | ------ | ---- | -------- |
-| `cloudy/`   | 10,000 | 多云 | ✓        |
-| `rainy/`    | 10,000 | 雨天 | ✓        |
-| `snowy/`    | 10,000 | 雪天 | ✓        |
-| `sunny/`    | 10,000 | 晴天 | ✓        |
-| `foggy/`    | 10,000 | 雾霾 | ⏭ 跳过   |
-| `thundery/` | 10,000 | 雷暴 | ⏭ 跳过   |
-
-> `haze` 目录通过 `class_aliases` 映射到 `foggy` 后再跳过（foggy 不在 class_names 中）。
-> 当前实际参与训练：4 类 × 10,000 = **40,000** 张。
-
-`config.py` 中 `data_roots: "auto"` 自动扫描 `datasets/` 下的 `weather_classification/`，`prepare_data()` 复制到可写目录 `_data/weather/`。
-
-**类名匹配规则**（见 `data/dataset._auto_class_map`）：
-1. 精确匹配 `class_names` → 直接加载
-2. 命中 `class_aliases` 且目标在 `class_names` → 映射后加载
-3. 模糊匹配（小写一致）→ 自动关联
-4. 以上都不匹配 → 保留原名，下游 `_iter_class_dirs` 自动跳过
-
-```python
-"class_names": sorted(["cloudy", "rainy", "snowy", "sunny", "other"]),
-"skip_classes": ["other"],
-"class_aliases": {
-    "cloud": "cloudy",
-    "rain": "rainy",
-    "snow": "snowy",
-    "sun": "sunny",
-},
+```
+[1] build:   datasets → _data/tmp/<source>/<class>/ + .skyeye_index.json (SHA-256)
+[2] split:   按源名分 train/test，过滤无关类
+[3] balance: test 取整 ceil(100)，train 取整 floor(100)，多余丢弃
+[4] move:    按列表移动 → _data/weather/train/ + test/
+[5] clean:   删除 _data/tmp/
 ```
 
-> 不在 `class_names` 中的源类（foggy, thundery, dew, rime, sandstorm, frost 等）**不改名、不加载**，维持原样跳过。
+缓存：`.skyeye_index.json` 记录每张图片的 SHA-256、来源、状态。源文件不变则跳过扫描（二次运行 0.1s）。
+
+### 训练集
+
+`datasets/<hash>/weather_classification/` — 4 类 × 10,000 张，去重后 **~34,700** 张：
+
+| 目录      | 数量   | 中文 |
+| --------- | ------ | ---- |
+| `cloudy/` | 10,000 | 多云 |
+| `rainy/`  | 10,000 | 雨天 |
+| `snowy/`  | 10,000 | 雪天 |
+| `sunny/`  | 10,000 | 晴天 |
+
+> `haze`/`foggy`/`thundery` 不在 `class_names` → 跳过
+
+### 测试集（Kaggle 外部数据源）
+
+| 数据集 | 文件数 | 可用 |
+| ----- | ------ | ---- |
+| rome-weather-classification | 200 | 197 |
+| pratik2901 multiclass | 768 | 747 |
+| vijaygiitk multiclass | 850 | 85* |
+| jehanbhathena weather-dataset | 1,147 | 1,130 |
+
+> *vijaygiitk 与 pratik2901 大量重叠（Kaggle 镜像数据集）
+
+最终测试集：**6,400** 张（每类 1,600 均衡，15.6%），Kaggle 不足部分从训练集按比例补充。
+
+### 类名匹配
+
+`class_aliases`（训测共用）统一映射：
+
+```python
+"class_aliases": {
+    "cloud": "cloudy", "rain": "rainy", "snow": "snowy", "sun": "sunny",
+    "Cloudy": "cloudy", "Rainy": "rainy", "Snowy": "snowy", "Sunny": "sunny",
+    "Rain": "rainy", "Shine": "sunny", "shine": "sunny",
+},
+```
 
 ## 常用命令
 
@@ -128,34 +147,46 @@ python -m pytest tests/ -v
 
 ### 教师模型优化组合
 
-单阶段 Cosine 训练，共 20 epoch，无 SAM。Per-step Warmup(2ep) → Cosine(18ep, eta_min=1e-6)，LLRD layer_decay=0.6。对齐 ConvNeXt V2 官方 finetune 风格，无 DRW 过采样、无阶段分割。
+单阶段 Cosine 训练，共 10 epoch，无 SAM、无 EMA。Per-step Warmup(2ep) → Cosine(8ep, eta_min=1e-6)，LLRD layer_decay=0.8。对齐 ConvNeXt V2 官方 finetune 风格，无 DRW 过采样、无阶段分割。
 
 | 策略          | 参数                                         | 说明                                                                 |
 | ------------- | -------------------------------------------- | -------------------------------------------------------------------- |
 | 分类头        | GAP → LayerNorm → Linear(init×0.001)         | 保留预训练 LayerNorm，小初始化新 FC（pre_logits=False）              |
-| LLRD          | layer_decay=0.6, head_lr=1.5e-4, min_lr=1e-6 | group-wise 逐层衰减，stem→head 渐进放权；norm/bias 不做 weight decay |
-| Per-step 调度 | Warmup(2ep) → Cosine(18ep)                   | 所有参数组共享倍率，替代 epoch 级调度                                |
-| CrossEntropy  | label smoothing=0                            | 四类均衡；避免 Focal 放大冲突标签                                    |
-| MixUp         | α=0.1                                        | 唯一软标签正则；消融实验最优；CutMix=0, RandomErasing=0              |
-| EMA           | decay=0.9999                                 | 半衰期约 3.3 epoch；每步更新，每轮同时验证 raw + EMA 并选优          |
-| DropPath      | 0.1                                          | Stochastic Depth（官方 Base 默认值）                                 |
+| LLRD          | layer_decay=0.8, head_lr=1.5e-4, min_lr=1e-6 | 13 层分组逐层衰减，stem→head 渐进放权；norm/bias 不做 weight decay   |
+| Per-step 调度 | Warmup(2ep) → Cosine(8ep)                    | 所有参数组共享倍率，替代 epoch 级调度                                |
+| CrossEntropy  | label_smoothing=0.1                          | 软化标签防过自信；配合手动 class_weight 补偿少数类                   |
+| MixUp         | α=0.2, warmup 2ep, off at epoch 7            | 动态 MixUp：前期抹平决策边界，后期依赖硬标签精细收敛                 |
+| DropPath      | 0.3                                          | Stochastic Depth（强化正则，延缓过拟合拐点）                         |
 | Weight Decay  | 0.05                                         | 对齐官方 ConvNeXt V2 finetune                                        |
 | BF16 AMP      | autocast + clip_grad                         | RTX 5070 原生支持，无需 GradScaler                                   |
-| Grad Clip     | 5.0                                          | 官方建议值；若从不触发可考虑关闭                                     |
+| Grad Clip     | 3.0                                          | 收紧裁剪，保护底层特征                                               |
+| Class Weight  | {"cloudy": 0.58, "rainy": 3.5, ...}          | 手动逆频率加权，Rainy 3.5 加大错分惩罚                               |
+| Random Erasing| prob=0.25                                    | 强制模型关注局部纹理（雨丝/水渍），区分 Cloudy↔Rainy                 |
+| Betas         | [0.9, 0.99]                                  | 短二阶矩窗口，小数据集加速梯度适应                                   |
+| Channels Last | True                                         | NHWC 内存格式 → tensor core 吞吐 +10-20%                             |
 
-当前架构为 ConvNeXt V2 Base@384 → ConvNeXt V2 Tiny@384，KD 特征按 reduction `4/8/16/32` 对齐所有 4 个 Stage。旧 ConvNeXt V1 / MobileNetV4 checkpoint 与训练备份均不兼容，必须重新训练。
+> EMA 已移除 — 35k 均衡数据 + 短训练（<15 Epoch）场景下 Raw 权重始终优于 EMA。
 
-学生先蒸馏 20 轮，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 4×NCKD)`，温度 `T=4`，前 4 epoch 按 `0.25/0.5/0.75/1.0` 升权；另加固定权重 `0.05` 的多尺度特征 MSE（reductions 4/8/16/32）。教师学生同为 384 输入，无需分辨率插值。最佳学生按 Val Macro F1 选择。
+当前架构为 ConvNeXt V2 Base@384 → ConvNeXt V2 Tiny@224（**跨分辨率 KD**，Teacher384Wrapper 将学生 224 输入上采样到 384）。KD 特征按 reduction `8/16/32` 对齐 3 个 Stage。旧 ConvNeXt V1 / MobileNetV4 checkpoint 与训练备份均不兼容，必须重新训练。
+
+蒸馏默认使用**平台数据集** (`datasets/官方数据集/`) stratified split 15% val + 逆频率 class_weight；若目录不存在则回退到 SkyEye 五步管线。
+
+学生蒸馏 12 轮，LLRD layer_decay=0.8，LR warmup 2 轮。logits 蒸馏采用 DKD：`CE + warmup × (1×TCKD + 8×NCKD)`，温度 `T=3.0`，前 4 epoch 线性升权；另加固定权重 `0.5` 的多尺度特征 MSE（L2 归一化，reductions 8/16/32）。学生 LLRD+proj 使用 Step-level Warmup(2ep)→Cosine(10ep)。最佳学生按 Val Macro F1 选择。
 
 ### 已知经验
 
 - **SAM 对该任务无效**：SAM rho=0.05 导致 Macro F1 从 0.8931 跌到 0.8744，已移除
-- **cloudy 是唯一瓶颈**：4 类 holdout 下 cloudy F1=0.8547（正确率 83.1%），其他三类 >0.91。主要混淆：cloudy↔rainy（雨后积水特征）、cloudy↔sunny
-- **模型严重过自信**：91% 样本 margin>0.99，437 个 holdout 错误中 427 个为高置信错分。教师 softmax 总是有峰值，从不输出均匀分布
+- **EMA 对该任务无效**：35k 均衡数据 + 短训练（<15 Epoch）场景下 Raw 权重始终优于 EMA，已移除
+- **cloudy 是唯一瓶颈**：主要混淆 cloudy↔rainy（雨后积水特征）、cloudy↔sunny
+- **模型严重过自信**：91% 样本 margin>0.99，教师 softmax 总是有峰值，从不输出均匀分布
 - **标签噪声很少**：全量 40k 中仅约 200 张可疑标签错误（Tier 1+2），不到 0.5%
-- **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm / Layer-wise LR；每轮同时验证 raw + EMA，并按 EMA Macro F1 选择最佳 checkpoint
-- **蒸馏训练指标口径**：训练侧记录 Objective/KD/Feature loss；验证侧记录同口径 loss + F1/Acc，最佳学生按 `Val Macro F1` 选择
-- **教师直接部署不可行**：教师模型 ONNX 体积大、CPU 推理慢，超比赛 70 分钟限制。蒸馏到轻量学生模型（ConvNeXt V2 Tiny@384）是必须的
+- **学生超越教师**：蒸馏学生 F1 0.9527 > 教师 0.9345，跨分辨率 + DKD（β=8.0）+ 加强特征权重 0.5 组合高效
+- **动态 MixUp 有效**：前期 α=0.2 + warmup 2ep + off epoch 7 消除后期梯度尖峰
+- **手动 class_weight 有效**：Rainy 3.5 权重显著提升 recall 而不牺牲其他类
+- **教师训练指标口径**：训练侧记录 Objective Loss / Grad Norm / Layer-wise LR；每轮验证 raw 权重，按 Val Macro F1 选择最佳 checkpoint
+- **蒸馏训练指标口径**：训练侧记录 Objective/KD(含 TCKD/NCKD)/Feature loss；验证侧记录同口径 loss + F1/Acc + per-class F1 + 混淆率。最佳学生按 `Val Macro F1` 选择
+- **教师直接部署不可行**：教师模型 ONNX 体积大、CPU 推理慢，超比赛 70 分钟限制。蒸馏到轻量学生模型（ConvNeXt V2 Tiny@224）是必须的
+- **两种蒸馏数据模式**：平台数据集（stratified split + class_weight）或 SkyEye 五步管线（向后兼容）
 
 ## 注意事项
 
@@ -167,7 +198,7 @@ python -m pytest tests/ -v
 - 预训练模型下载已配置 HF 镜像：`config.py` 中 `HF_ENDPOINT=https://hf-mirror.com`
 - 训练结果务必指定输出到 `results/` 目录
 - `.venv/` 是本地虚拟环境目录（已在 `.gitignore` 中排除）
-- `_data/` 是数据集合并可写目录（已在 `.gitignore` 中排除）
+- `_data/` 是数据管线产物：`.skyeye_index.json`（全局指纹）+ `weather/train/` + `weather/test/`（已在 `.gitignore` 中排除）
 - **Windows**：`num_workers=0`，避免 IPC 共享内存压力
 - **Windows**：`fp16`/BF16 混合精度仅在 CUDA 上生效，CPU 训练自动跳过
 - BF16 autocast 用于训练（RTX 5070 原生支持，无需 GradScaler）
@@ -176,7 +207,8 @@ python -m pytest tests/ -v
 - ONNX 自动加载前必须通过 manifest 校验（checkpoint 哈希、类别、架构、输入尺寸）
 - `active_class_names` = `class_names` - `skip_classes`，推理/ONNX 构建必须用此而非 `class_names`（否则维度错位）
 - 教师模型最终保存到 `results/teacher_best.pth`（训练周期备份在 `results/checkpoints/teacher/`）
-- 学生蒸馏最优保存到 `results/student_best.pth`
+- 学生蒸馏最优保存到 `results/student_best.pth`（训练周期备份在 `results/checkpoints/distill/`）
+- 蒸馏默认使用 `platform_data_root`（`datasets/官方数据集/`）stratified split；不存在则回退 SkyEye 五步管线
 - **NotebookEdit**：`git checkout`/`git stash` 后需先重新 `Read` notebook，否则会报 "modified since read" 错误
 - **nn.Module 损失函数**：带 buffer 的损失需 `.to(device)`，`register_buffer` 确保 buffer 随 module 移动
 - **分批 commit**：同一文件跨批次改动交织时，`git add -p` 处理不了。正确方式：备份最终状态 → reset → 逐批手动编辑 → 逐批 commit

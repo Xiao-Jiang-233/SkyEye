@@ -860,7 +860,10 @@ def create_dataloaders(
     nw = num_workers if num_workers is not None else cfg["num_workers"]
 
     # 训练集
-    train_dataset = ImageFolder(train_root, transform=get_train_transforms(size))
+    train_dataset = ImageFolder(train_root, transform=get_train_transforms(
+        size,
+        random_erasing_prob=cfg.get("teacher_random_erasing_prob", 0.0),
+    ))
     expected_classes = list(cfg.get("active_class_names", []))
     if train_dataset.classes != expected_classes:
         raise RuntimeError(

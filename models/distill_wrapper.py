@@ -6,17 +6,19 @@
 1. DKD：解耦目标类 TCKD 与非目标类 NCKD
 2. 中间层特征蒸馏：MSE(proj(feat_S), feat_T)
 """
+import math
+import os
+
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR, SequentialLR
 from torch.amp import autocast
-import os
-import numpy as np
 from tqdm import tqdm
 
 from config import CONFIG
+from training.train_teacher import _normalize_param_name, _get_num_layer_for_convnext
 from utils.checkpoint import (
     TRAINING_BACKUP_VERSION,
     atomic_torch_save,
@@ -101,18 +103,24 @@ def decoupled_kd_loss(
         F.softmax(masked_teacher_logits, dim=1),
         reduction="batchmean",
     ) * scale
-    return alpha * tckd_loss + beta * nckd_loss
+    return alpha * tckd_loss + beta * nckd_loss, tckd_loss, nckd_loss
 
 
 class FeatureProjector(nn.Module):
     """
     1×1 卷积投影层：将 Student 的特征通道数映射到 Teacher 的通道数
     用于中间层特征对齐
+
+    BN 层强制投影输出为标准正态分布，防止随机初始化的 1×1 Conv
+    输出未归一化特征导致后续 MSE 数值爆炸、梯度淹没分类头。
     """
 
     def __init__(self, student_channels, teacher_channels):
         super().__init__()
-        self.proj = nn.Conv2d(student_channels, teacher_channels, kernel_size=1)
+        self.proj = nn.Sequential(
+            nn.Conv2d(student_channels, teacher_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(teacher_channels),
+        )
 
     def forward(self, student_feat):
         return self.proj(student_feat)
@@ -132,12 +140,13 @@ class DistillationTrainer:
         cfg: dict — CONFIG 字典
     """
 
-    def __init__(self, teacher, student, device, cfg=None, class_names=None):
+    def __init__(self, teacher, student, device, cfg=None, class_names=None, class_weights=None):
         self.teacher = teacher
         self.student = student
         self.device = device
         self.cfg = cfg or CONFIG
         self.class_names = class_names  # 避免 evaluate 中链式耦合 loader.dataset.dataset.classes
+        self.class_weights = class_weights  # inverse-frequency CE weight，仅 CE loss 使用
 
         # 自适应 AMP
         self.use_amp = self.cfg["fp16"] and self.device.type == "cuda"
@@ -215,6 +224,9 @@ class DistillationTrainer:
             "feature_warmup_epochs",
             "feature_decay_epochs",
             "kd_lr",
+            "kd_head_lr",
+            "kd_layer_decay",
+            "kd_weight_decay",
             "kd_epochs",
             "teacher_model",
             "student_model",
@@ -282,26 +294,32 @@ class DistillationTrainer:
             student_logits,
             teacher_logits,
             labels,
-            dkd_scale=1.0):
+            dkd_scale=1.0,
+            labels_b=None,
+            lam=1.0):
         """
         计算 CE + DKD logits 蒸馏损失。
 
-        DKD 将目标类知识和非目标类关系知识解耦，避免标准 KL 中二者
-        相互抑制。训练初期通过 dkd_scale 线性启用。
-
-        Args:
-            student_logits: Tensor (B, C)
-            teacher_logits: Tensor (B, C)
-            labels: Tensor (B,)
+        支持 MixUp：传入 labels_b 和 lam 时，CE 使用混合标签（DKD 保持原标签）。
 
         Returns:
             Tensor: 蒸馏损失标量
         """
-        hard_loss = F.cross_entropy(
-            student_logits, labels,
-            label_smoothing=self.cfg["label_smoothing"],
-        )
-        dkd_loss = decoupled_kd_loss(
+        if labels_b is not None and lam < 1.0:
+            hard_loss = lam * F.cross_entropy(
+                student_logits, labels, weight=self.class_weights,
+                label_smoothing=self.cfg["label_smoothing"],
+            ) + (1.0 - lam) * F.cross_entropy(
+                student_logits, labels_b, weight=self.class_weights,
+                label_smoothing=self.cfg["label_smoothing"],
+            )
+        else:
+            hard_loss = F.cross_entropy(
+                student_logits, labels,
+                weight=self.class_weights,
+                label_smoothing=self.cfg["label_smoothing"],
+            )
+        dkd_total, tckd, nckd = decoupled_kd_loss(
             student_logits,
             teacher_logits,
             labels,
@@ -309,21 +327,25 @@ class DistillationTrainer:
             alpha=self.cfg["dkd_alpha"],
             beta=self.cfg["dkd_beta"],
         )
-        return (
+        combined = (
             self.cfg.get("dkd_ce_weight", 1.0) * hard_loss
-            + dkd_scale * self.cfg.get("dkd_weight", 1.0) * dkd_loss
+            + dkd_scale * self.cfg.get("dkd_weight", 1.0) * dkd_total
         )
+        return combined, hard_loss, tckd, nckd
 
     def feature_loss(self, student_feats, teacher_feats):
         """
-        计算中间层特征对齐损失
+        计算中间层特征对齐损失（通道级 L2 归一化后 MSE）
+
+        归一化去除特征图绝对幅度，仅保留通道间方向关系（结构化暗知识）。
+        损失值限制在 [0, 2]，避免随机初始化时数值爆炸淹没分类头梯度。
 
         Args:
             student_feats: list[Tensor] — 学生中间层特征
             teacher_feats: list[Tensor] — 教师中间层特征
 
         Returns:
-            Tensor: 特征 MSE 损失（取各 stage 均值）
+            Tensor: 归一化特征 MSE 损失（取各 stage 均值）
         """
         if len(self.proj_layers) == 0:
             return torch.tensor(0.0, device=self.device)  # 无投影层时跳过特征蒸馏
@@ -339,7 +361,10 @@ class DistillationTrainer:
                     mode="bilinear",
                     align_corners=False,
                 )
-            feat_loss += F.mse_loss(projected, teacher_target)
+            # 通道级 L2 归一化：去除幅度，保留方向 → 损失 ∈ [0, 2]
+            projected_norm = F.normalize(projected, dim=1, p=2)
+            teacher_norm = F.normalize(teacher_target, dim=1, p=2)
+            feat_loss += F.mse_loss(projected_norm, teacher_norm)
         return feat_loss / len(self.proj_layers)
 
     def train_step(self, images, labels, optimizer, epoch=1):
@@ -349,6 +374,8 @@ class DistillationTrainer:
         CE-only 模式（dkd_weight=0 且 kd_feature_weight=0）：跳过 Teacher forward，
         仅用 CE loss 训练 Student。Feature weight 通过 _feature_weight_scale 动态调度。
 
+        支持 MixUp（cfg["mixup_alpha"] > 0）：小数据/脏数据正则化。
+
         Returns:
             tuple: (total_loss, kd_loss, feat_loss, preds, grad_norm)
         """
@@ -356,6 +383,19 @@ class DistillationTrainer:
         labels = labels.to(self.device, non_blocking=True)
         if self.cfg.get("use_channels_last") and self.device.type == "cuda":
             images = images.to(memory_format=torch.channels_last)
+
+        # ── MixUp（前 2 epoch 预热期跳过） ──
+        mixup_alpha = self.cfg.get("mixup_alpha", 0.0)
+        mixup_warmup = self.cfg.get("mixup_warmup_epochs", 2)
+        if mixup_alpha > 0 and epoch > mixup_warmup:
+            lam = float(np.random.beta(mixup_alpha, mixup_alpha))
+            lam = max(lam, 1.0 - lam)  # 取 >0.5 的一侧，减少混淆
+            index = torch.randperm(images.size(0), device=self.device)
+            images = lam * images + (1.0 - lam) * images[index]
+            labels_a, labels_b = labels, labels[index]
+        else:
+            lam = 1.0
+            labels_a = labels_b = labels
 
         is_ce_only = (
             self.cfg.get("dkd_weight", 1.0) == 0.0
@@ -370,12 +410,23 @@ class DistillationTrainer:
             if is_ce_only:
                 # CE-only：不加载 Teacher，仅交叉熵
                 student_logits = self.student(images)
-                kd_loss = F.cross_entropy(
-                    student_logits, labels,
-                    label_smoothing=self.cfg["label_smoothing"],
-                )
+                if lam < 1.0:
+                    kd_combined = lam * F.cross_entropy(
+                        student_logits, labels_a, weight=self.class_weights,
+                        label_smoothing=self.cfg["label_smoothing"],
+                    ) + (1.0 - lam) * F.cross_entropy(
+                        student_logits, labels_b, weight=self.class_weights,
+                        label_smoothing=self.cfg["label_smoothing"],
+                    )
+                else:
+                    kd_combined = F.cross_entropy(
+                        student_logits, labels, weight=self.class_weights,
+                        label_smoothing=self.cfg["label_smoothing"],
+                    )
                 feat_loss = torch.tensor(0.0, device=self.device)
-                total_loss = kd_loss
+                total_loss = kd_combined
+                tckd = torch.tensor(0.0, device=self.device)
+                nckd = torch.tensor(0.0, device=self.device)
             else:
                 # 获取 Teacher 输出（无梯度）
                 with torch.no_grad():
@@ -394,11 +445,13 @@ class DistillationTrainer:
                 )
 
                 # 组合损失
-                kd_loss = self.distillation_loss(
+                kd_combined, ce_loss, tckd, nckd = self.distillation_loss(
                     student_logits,
                     teacher_logits,
-                    labels,
+                    labels_a,
                     dkd_scale=self._dkd_scale(epoch),
+                    labels_b=labels_b if lam < 1.0 else None,
+                    lam=lam,
                 )
                 feat_loss = self.feature_loss(student_feat_list, teacher_feat_list)
 
@@ -407,7 +460,7 @@ class DistillationTrainer:
                     self.cfg["kd_feature_weight"]
                     * self._feature_weight_scale(epoch)
                 )
-                total_loss = kd_loss + feat_weight * feat_loss
+                total_loss = kd_combined + feat_weight * feat_loss
 
         # 反向传播
         optimizer.zero_grad(set_to_none=True)
@@ -431,11 +484,185 @@ class DistillationTrainer:
         preds = student_logits.detach().argmax(dim=1)
         return (
             total_loss.item(),
-            kd_loss.item(),
+            kd_combined.item(),
             feat_loss.item(),
+            tckd.item(),
+            nckd.item(),
             preds,
             float(grad_norm.detach().cpu()),
         )
+
+    def _build_llrd_optimizer(self):
+        """为 Student + Projection layers 构建 LLRD AdamW。
+
+        ConvNeXt V2 Tiny 层级结构（layer_idx 越大越靠近输入）：
+          layer  0: stages.3 (Stage 4, 3 blocks)
+          layer  1-9: stages.2 (Stage 3, 9 blocks × 1 group)
+          layer 10: stages.1 (Stage 2, 3 blocks)
+          layer 11: stages.0 (Stage 1, 3 blocks)
+          layer 12: stem
+        共 13 层，layer_decay^idx 逐层衰减。
+
+        head.fc 新初始化 → head_lr；head.norm 预训练 → backbone_top_lr。
+        proj_layers 随机初始化 → backbone_top_lr。
+        """
+        cfg = self.cfg
+        head_lr = cfg.get("kd_head_lr", 1.5e-4)
+        backbone_top_lr = cfg["kd_lr"]
+        wd = cfg.get("kd_weight_decay", 0.05)
+        layer_decay = cfg.get("kd_layer_decay", 0.8)
+
+        # Tiny: Stage 3 = 9 blocks, 1 block per group → 9 组（与教师 Base 27/3=9 对齐）
+        num_stage3_blocks = 9
+        blocks_per_group = 1
+        total_layers = 13
+
+        layer_scales = {}
+        for i in range(total_layers):
+            layer_scales[i] = layer_decay ** i
+
+        # ---- 收集 Student 参数 ----
+        groups = {
+            "head_fc_weight": [],
+            "head_fc_bias": [],
+            "head_norm": [],
+            "layer": {},
+        }
+
+        for name, param in self.student.named_parameters():
+            if not param.requires_grad:
+                continue
+
+            norm_name = _normalize_param_name(name)
+            layer_idx, is_head = _get_num_layer_for_convnext(
+                norm_name,
+                num_stage3_blocks=num_stage3_blocks,
+                blocks_per_group=blocks_per_group,
+            )
+
+            no_decay = (param.ndim <= 1 or "bias" in norm_name
+                        or "norm" in norm_name.lower()
+                        or "grn" in norm_name.lower())
+
+            if is_head:
+                if no_decay:
+                    if "norm" in name.lower():
+                        groups["head_norm"].append(param)
+                    else:
+                        groups["head_fc_bias"].append(param)
+                else:
+                    groups["head_fc_weight"].append(param)
+            else:
+                if layer_idx not in groups["layer"]:
+                    groups["layer"][layer_idx] = {"decay": [], "no_decay": []}
+                key = "no_decay" if no_decay else "decay"
+                groups["layer"][layer_idx][key].append(param)
+
+        # ---- 构建 param_groups ----
+        param_groups = []
+
+        if groups["head_fc_weight"]:
+            param_groups.append({
+                "params": groups["head_fc_weight"],
+                "lr": head_lr,
+                "weight_decay": wd,
+                "group_name": "head_fc_weight",
+            })
+        if groups["head_fc_bias"]:
+            param_groups.append({
+                "params": groups["head_fc_bias"],
+                "lr": head_lr,
+                "weight_decay": 0.0,
+                "group_name": "head_fc_bias",
+            })
+        if groups["head_norm"]:
+            param_groups.append({
+                "params": groups["head_norm"],
+                "lr": backbone_top_lr,
+                "weight_decay": 0.0,
+                "group_name": "head_norm",
+            })
+
+        for layer_idx in sorted(groups["layer"].keys()):
+            scale = layer_scales[layer_idx]
+            layer_lr = backbone_top_lr * scale
+            layer_data = groups["layer"][layer_idx]
+            if layer_data["decay"]:
+                param_groups.append({
+                    "params": layer_data["decay"],
+                    "lr": layer_lr,
+                    "weight_decay": wd,
+                    "group_name": f"layer_{layer_idx}_decay",
+                })
+            if layer_data["no_decay"]:
+                param_groups.append({
+                    "params": layer_data["no_decay"],
+                    "lr": layer_lr,
+                    "weight_decay": 0.0,
+                    "group_name": f"layer_{layer_idx}_no_decay",
+                })
+
+        # ---- Proj layers（随机初始化，使用 backbone_top_lr） ----
+        proj_decay = []
+        proj_no_decay = []
+        for name, param in self.proj_layers.named_parameters():
+            if not param.requires_grad:
+                continue
+            if param.ndim <= 1 or "bias" in name:
+                proj_no_decay.append(param)
+            else:
+                proj_decay.append(param)
+        if proj_decay:
+            param_groups.append({
+                "params": proj_decay,
+                "lr": backbone_top_lr,
+                "weight_decay": wd,
+                "group_name": "proj_decay",
+            })
+        if proj_no_decay:
+            param_groups.append({
+                "params": proj_no_decay,
+                "lr": backbone_top_lr,
+                "weight_decay": 0.0,
+                "group_name": "proj_no_decay",
+            })
+
+        # ---- 验证参数无遗漏、无重复 ----
+        all_ids = set()
+        for group in param_groups:
+            for p in group["params"]:
+                pid = id(p)
+                if pid in all_ids:
+                    raise RuntimeError(
+                        f"参数重复出现在多个 optimizer group 中"
+                    )
+                all_ids.add(pid)
+
+        model_param_ids = {
+            id(p)
+            for p in list(self.student.parameters())
+            + list(self.proj_layers.parameters())
+            if p.requires_grad
+        }
+        missing = model_param_ids - all_ids
+        if missing:
+            raise RuntimeError(
+                f"{len(missing)} 个参数未分配到任何 optimizer group"
+            )
+
+        use_fused = any(
+            p.is_cuda for group in param_groups for p in group["params"]
+        )
+        optimizer = optim.AdamW(param_groups, fused=use_fused)
+
+        # 日志
+        print(f"LLRD optimizer: {len(param_groups)} param groups, "
+              f"layer_decay={layer_decay}, total_layers={total_layers}")
+        for g in param_groups:
+            print(f"  {g['group_name']}: lr={g['lr']:.2e}, "
+                  f"wd={g['weight_decay']}, params={len(g['params'])}")
+
+        return optimizer
 
     def train(self, train_loader, val_loader, resume_path=None):
         """
@@ -459,13 +686,8 @@ class DistillationTrainer:
             "results/student_best.pth",
         )
 
-        # 优化器（student + projection layers）
-        optimizer = optim.AdamW(
-            self._optimizer_parameters,
-            lr=self.cfg["kd_lr"],
-            weight_decay=self.cfg.get("kd_weight_decay", 1e-4),
-            fused=self.device.type == "cuda",
-        )
+        # 优化器（LLRD：student layer_decay + proj_layers backbone_top_lr）
+        optimizer = self._build_llrd_optimizer()
 
         # DKD 预热轮数验证
         dkd_warmup = self.cfg.get("dkd_warmup_epochs", 4)
@@ -474,18 +696,24 @@ class DistillationTrainer:
                 "dkd_warmup_epochs 必须在 [0, kd_epochs] 内"
             )
 
-        # 调度器：Linear warmup → CosineAnnealing
+        # Step-level 调度器：Warmup(2ep) → Cosine(10ep)，每 batch 更新
+        # 3.8k/B20≈161 steps/epoch, epoch 级太粗糙, 必须 step 级
         warmup_epochs = self.cfg.get("kd_lr_warmup_epochs", 2)
-        if not 0 <= warmup_epochs < self.cfg["kd_epochs"]:
-            raise ValueError(
-                "kd_lr_warmup_epochs 必须在 [0, kd_epochs) 内"
-            )
-        if warmup_epochs > 0:
-            warmup = LinearLR(optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs)
-            cosine = CosineAnnealingLR(optimizer, T_max=self.cfg["kd_epochs"] - warmup_epochs)
-            scheduler = SequentialLR(optimizer, schedulers=[warmup, cosine], milestones=[warmup_epochs])
-        else:
-            scheduler = CosineAnnealingLR(optimizer, T_max=self.cfg["kd_epochs"])
+        steps_per_epoch = len(train_loader)
+        total_steps = steps_per_epoch * self.cfg["kd_epochs"]
+        warmup_steps = steps_per_epoch * warmup_epochs
+        min_lr_ratio = self.cfg.get("kd_min_lr", 1e-6) / self.cfg["kd_lr"]
+
+        def _kd_lr_factor(step):
+            if step < warmup_steps:
+                return 0.1 + 0.9 * step / max(1, warmup_steps)
+            progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+            return max(0.5 * (1.0 + math.cos(math.pi * progress)), min_lr_ratio)
+
+        scheduler = optim.lr_scheduler.LambdaLR(optimizer, _kd_lr_factor)
+        print(f"KD Step scheduler: {warmup_steps} warmup + "
+              f"{total_steps - warmup_steps} cosine steps, "
+              f"min_lr_ratio={min_lr_ratio:.4f}")
 
         best_f1 = 0.0
         best_student_state = None
@@ -576,6 +804,8 @@ class DistillationTrainer:
             train_total_sum = 0.0
             train_kd_sum = 0.0
             train_feature_sum = 0.0
+            train_tckd_sum = 0.0
+            train_nckd_sum = 0.0
             train_samples = 0
             grad_norm_sum = 0.0
             grad_norm_max = 0.0
@@ -593,7 +823,7 @@ class DistillationTrainer:
                 ),
             )
             for batch_idx, (images, labels) in enumerate(pbar):
-                total, kd, feat, _preds, grad_norm = self.train_step(
+                total, kd, feat, tckd, nckd, _preds, grad_norm = self.train_step(
                     images,
                     labels,
                     optimizer,
@@ -603,7 +833,12 @@ class DistillationTrainer:
                 train_total_sum += total * batch_size
                 train_kd_sum += kd * batch_size
                 train_feature_sum += feat * batch_size
+                train_tckd_sum += tckd * batch_size
+                train_nckd_sum += nckd * batch_size
                 train_samples += batch_size
+
+                # Step-level LR update
+                scheduler.step()
 
                 grad_norm_sum += grad_norm
                 if not np.isfinite(grad_norm):
@@ -620,92 +855,75 @@ class DistillationTrainer:
                         "grad": f"{grad_norm:.3f}",
                     })
 
-            scheduler.step()
-
             # --- Validate ---
             val_metrics = self.evaluate(val_loader, epoch=global_epoch)
             train_total = train_total_sum / train_samples
             train_kd = train_kd_sum / train_samples
             train_feature = train_feature_sum / train_samples
+            train_tckd = train_tckd_sum / train_samples
+            train_nckd = train_nckd_sum / train_samples
             avg_grad_norm = grad_norm_sum / grad_norm_steps
 
-            cloudy_precision = val_metrics["per_class_precision"].get(
-                "cloudy",
-                0.0,
-            )
-            cloudy_recall = val_metrics["per_class_recall"].get(
-                "cloudy",
-                0.0,
-            )
+            cloudy_precision = val_metrics["per_class_precision"].get("cloudy", 0.0)
+            cloudy_recall = val_metrics["per_class_recall"].get("cloudy", 0.0)
             confusion_rates = {
-                source_name: confusion_rate(
-                    val_metrics,
-                    source_name,
-                    "cloudy",
-                    self.class_names,
-                )
-                for source_name in ("sunny", "rainy", "foggy")
+                src: confusion_rate(val_metrics, src, "cloudy", self.class_names)
+                for src in ("sunny", "rainy")
             }
 
+            val_f1 = val_metrics["f1_macro"]
+            val_acc = val_metrics["accuracy"]
+            val_cloudy_f1 = val_metrics["per_class_f1"].get("cloudy", 0.0)
+
             print(
-                f"KD Epoch {global_epoch}: "
-                f"Train Objective={train_total:.4f} | "
-                f"DKD+CE={train_kd:.4f} | "
-                f"DKD Scale={dkd_scale:.2f} | "
-                f"Feature={train_feature:.4f} | "
-                f"LR={epoch_lr:.3e} | "
-                f"GradNorm={avg_grad_norm:.3f}/{grad_norm_max:.3f}"
+                f"KD {global_epoch:2d} | Obj={train_total:.3f} KD={train_kd:.3f} "
+                f"TCKD={train_tckd:.4f} NCKD={train_nckd:.4f} "
+                f"Feat={train_feature:.4f} LR={epoch_lr:.1e}"
             )
             print(
-                f"  Val: Objective={val_metrics['objective_loss']:.4f} | "
-                f"DKD+CE={val_metrics['kd_loss']:.4f} | "
-                f"Feature={val_metrics['feature_loss']:.4f} | "
-                f"F1={val_metrics['f1_macro']:.4f} | "
-                f"Acc={val_metrics['accuracy']:.2f}%"
+                f"  Val F1={val_f1:.4f} Acc={val_acc:.1f}% "
+                f"| c_F1={val_cloudy_f1:.4f} "
+                f"s_F1={val_metrics['per_class_f1'].get('snowy', 0):.4f} "
+                f"r_F1={val_metrics['per_class_f1'].get('rainy', 0):.4f} "
+                f"su_F1={val_metrics['per_class_f1'].get('sunny', 0):.4f}"
             )
             print(
-                f"  Cloudy: P={cloudy_precision:.4f} | "
-                f"R={cloudy_recall:.4f} | "
-                f"F1={val_metrics['per_class_f1'].get('cloudy', 0.0):.4f} | "
-                f"->cloudy sunny={confusion_rates['sunny']:.2%}, "
-                f"rainy={confusion_rates['rainy']:.2%}, "
-                f"foggy={confusion_rates['foggy']:.2%}"
+                f"  su->c={confusion_rates['sunny']:.1%} "
+                f"r->c={confusion_rates['rainy']:.1%}"
             )
 
             feat_w_scale = self._feature_weight_scale(global_epoch)
-            logger.log_metrics("train", {
-                "Objective_Loss": train_total,
-                "DKD_CE_Loss": train_kd,
+            logger.log_metrics("KD/Train", {
+                "Objective": train_total,
+                "DKD_CE": train_kd,
+                "TCKD": train_tckd,
+                "NCKD": train_nckd,
                 "DKD_Scale": dkd_scale,
-                "Feature_Loss": train_feature,
-                "Feature_Weight_Scale": feat_w_scale,
-                "Learning_Rate": epoch_lr,
-                "Grad_Norm_Mean": avg_grad_norm,
-                "Grad_Norm_Max": grad_norm_max,
+                "Feature": train_feature,
+                "FeatWeight": feat_w_scale,
+                "LR": epoch_lr,
+                "GradNorm_Mean": avg_grad_norm,
+                "GradNorm_Max": grad_norm_max,
             }, global_epoch)
 
-            raw_log_metrics = {
-                "Objective_Loss": val_metrics["objective_loss"],
-                "DKD_CE_Loss": val_metrics["kd_loss"],
-                "Feature_Loss": val_metrics["feature_loss"],
-                "F1_Macro": val_metrics["f1_macro"],
-                "Acc": val_metrics["accuracy"],
-                "Cloudy_Precision": cloudy_precision,
-                "Cloudy_Recall": cloudy_recall,
+            val_log = {
+                "Objective": val_metrics["objective_loss"],
+                "DKD_CE": val_metrics["kd_loss"],
+                "Feature": val_metrics["feature_loss"],
+                "F1_Macro": val_f1,
+                "Acc": val_acc,
+                "Cloudy_P": cloudy_precision,
+                "Cloudy_R": cloudy_recall,
+                "Sunny->Cloudy": confusion_rates["sunny"],
+                "Rainy->Cloudy": confusion_rates["rainy"],
             }
             for cls_name, cls_f1 in val_metrics["per_class_f1"].items():
-                raw_log_metrics[f"F1_{cls_name}"] = cls_f1
-            logger.log_metrics("val", raw_log_metrics, global_epoch)
+                val_log[f"F1_{cls_name}"] = cls_f1
+            logger.log_metrics("KD/Val", val_log, global_epoch)
 
-            logger.log_metrics("val_confusion", {
-                "Sunny_to_Cloudy_Rate": confusion_rates["sunny"],
-                "Rainy_to_Cloudy_Rate": confusion_rates["rainy"],
-                "Foggy_to_Cloudy_Rate": confusion_rates["foggy"],
-            }, global_epoch)
             logger.flush()
 
             # 保存最佳
-            val_f1 = val_metrics["f1_macro"]
             if val_f1 > best_f1:
                 best_f1 = val_f1
                 best_student_state = {
@@ -841,7 +1059,7 @@ class DistillationTrainer:
                         teacher_feats,
                         student_feats,
                     )
-                    kd_loss = self.distillation_loss(
+                    kd_loss, _, _, _ = self.distillation_loss(
                         student_logits,
                         teacher_logits,
                         labels_device,

@@ -7,7 +7,6 @@
 
 import hashlib
 import json
-import math
 import os
 import random
 import shutil
@@ -283,10 +282,8 @@ def balance_lists(index, train_list, test_list, ratio=0.15):
     """
     测试集不足 ratio → 从 train_list 抽样移入 test_list
 
-    取整规则：
-    - 测试集每类目标数向上取整到 100（ceil）
-    - 训练集每类目标数向下取整到 100（floor）
-    - 多余文件直接从列表中删除
+    按类别使用精确比例目标（不取整），不丢弃任何文件。
+    train = total - test_target，保证 100% 利用率。
 
     ⚠️ 同时从 train_list 删除被选中的条目（in-place 修改）
 
@@ -295,7 +292,6 @@ def balance_lists(index, train_list, test_list, ratio=0.15):
     """
     total = len(train_list) + len(test_list)
     current = len(test_list)
-    target_total = int(total * ratio)
 
     # 按类别分组
     class_buckets = {}
@@ -309,55 +305,28 @@ def balance_lists(index, train_list, test_list, ratio=0.15):
 
     rng = random.Random(CONFIG["seed"])
     moves = []
-    drops = []  # 取整后多余的文件
 
     for cls in sorted(class_buckets.keys()):
         cls_total = per_class_total[cls]
         cls_test_current = sum(1 for rel in test_list if index[rel]["class"] == cls)
-        cls_train_current = len(class_buckets.get(cls, []))
 
-        # 精确目标
-        cls_test_exact = max(cls_test_current, int(cls_total * ratio))
-
-        # 取整：测试向上、训练向下
-        cls_test_ceil = math.ceil(cls_test_exact / 100) * 100
-        cls_train_floor = math.floor((cls_total - cls_test_ceil) / 100) * 100
-
-        # 溢出检查
-        if cls_train_floor + cls_test_ceil > cls_total:
-            cls_train_floor = cls_total - cls_test_ceil
-        if cls_train_floor < 0:
-            cls_train_floor = 0
+        # 精确目标（不取整）
+        cls_test_target = max(cls_test_current, int(cls_total * ratio))
 
         # 测试需要补充的数量
-        shortage = cls_test_ceil - cls_test_current
-        if shortage > 0 and cls_train_current > 0:
-            take = min(shortage, cls_train_current)
-            selected = rng.sample(class_buckets[cls], take)
-            moves.extend(selected)
-            # 从 bucket 移除已选
-            remaining = [r for r in class_buckets[cls] if r not in set(selected)]
-            class_buckets[cls] = remaining
-        else:
-            remaining = class_buckets[cls]
-
-        # 训练集剩余文件取整后多余的直接丢弃
-        train_after_move = len(remaining)
-        if train_after_move > cls_train_floor:
-            drop_n = train_after_move - cls_train_floor
-            dropped = rng.sample(remaining, drop_n)
-            drops.extend(dropped)
-            remaining = [r for r in remaining if r not in set(dropped)]
-
-        class_buckets[cls] = remaining
+        shortage = cls_test_target - cls_test_current
+        if shortage > 0:
+            take = min(shortage, len(class_buckets[cls]))
+            if take > 0:
+                selected = rng.sample(class_buckets[cls], take)
+                moves.extend(selected)
+                class_buckets[cls] = [
+                    r for r in class_buckets[cls] if r not in set(selected)
+                ]
 
     # 汇总 train_list
     train_list[:] = [rel for bucket in class_buckets.values() for rel in bucket]
     test_list.extend(moves)
-
-    # 标记丢弃的文件
-    for rel in drops:
-        index[rel]["status"] = "skip_round"
 
     # 统计
     new_test = len(test_list)
@@ -368,10 +337,6 @@ def balance_lists(index, train_list, test_list, ratio=0.15):
         move_counts = Counter(index[rel]["class"] for rel in moves)
         for cls, n in sorted(move_counts.items()):
             print(f"  supplement {cls}: +{n}")
-    if drops:
-        drop_counts = Counter(index[rel]["class"] for rel in drops)
-        for cls, n in sorted(drop_counts.items()):
-            print(f"  dropped {cls}: {n}")
 
     return train_list, test_list
 

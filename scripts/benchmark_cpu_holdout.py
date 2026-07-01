@@ -27,7 +27,6 @@ from config import CONFIG
 from data.augmentations import get_val_transforms
 from data.dataset import prepare_data
 from utils.artifacts import validate_deployment_artifact
-from utils.data_split import split_train_val_indices
 
 
 class FrequencySampler:
